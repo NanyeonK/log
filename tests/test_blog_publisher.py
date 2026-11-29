@@ -72,7 +72,7 @@ class PublisherRegression(unittest.TestCase):
         with patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', state), patch('sys.argv', ['blog-publish', '--dry-run', '--source-log', str(self.source), '--source-academic', str(academic)]), patch.dict(os.environ, {'BLOG_IMAGE_SINK':'r2', 'BLOG_IMAGE_PUBLIC_BASE':'https://images.example'}, clear=False), redirect_stdout(io.StringIO()) as output:
             publisher.main()
         text = output.getvalue()
-        for value in ('log ko: add', 'log en: add', 'f/5994471abb01-a.jpg (5 bytes)', 'total: 5 bytes'): self.assertIn(value, text)
+        for value in ('log ko: add', 'log en: add', 'f/5994471abb01-a.jpg (5 bytes)', 'total: up to 5 bytes (keys already present remotely are skipped)'): self.assertIn(value, text)
     def test_repo_transfer_and_hash(self):
         repo = self.root/'repo'; repo.mkdir(); git('init', cwd=repo)
         image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'abc')
@@ -170,16 +170,16 @@ class ReviewRegression(PublisherRegression):
 
 class SecondReviewRegression(PublisherRegression):
     def test_content_addressed_urls_and_source_unchanged(self):
-        image = self.source/'images/f/a#b.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'abc')
-        body = '![x](images/f/a#b.jpg)\n\n![y][photo]\n\n[photo]: images/f/a#b.jpg'
-        note(self.source/'a.md', 'cover: images/f/a#b.jpg\n', body)
+        image = self.source/'images/f/a-b.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'abc')
+        body = '![x](images/f/a-b.jpg)\n\n![y](images/f/a-b.jpg)'
+        note(self.source/'a.md', 'cover: images/f/a-b.jpg\n', body)
         note(self.source/'en/a.md', '', body)
         before = (self.source/'a.md').read_bytes()
         posts, errors, images = self.scan(); self.assertFalse(errors)
         keys = publisher.prepare_r2(posts, images, 'https://cdn.example/base')
-        self.assertEqual(list(keys), ['f/ba7816bf8f01-a#b.jpg'])
+        self.assertEqual(list(keys), ['f/ba7816bf8f01-a-b.jpg'])
         for _, content in posts.values():
-            self.assertIn(b'https://cdn.example/base/f/ba7816bf8f01-a%23b.jpg', content)
+            self.assertIn(b'https://cdn.example/base/f/ba7816bf8f01-a-b.jpg', content)
             self.assertNotIn(b'](images/', content)
         self.assertEqual(before, (self.source/'a.md').read_bytes())
         for base in ('https://user:pass@host', 'https://host/?secret=x', 'https://host/#x', 'http://host'):
@@ -208,29 +208,28 @@ class SecondReviewRegression(PublisherRegression):
         (self.source/'_TEMPLATE-log.md').write_text('template')
         with self.assertRaisesRegex(ValueError, 'more than 2'): publisher.guard_absent(self.source, old, False)
         publisher.guard_absent(self.source, old, True)
-        with self.assertRaisesRegex(ValueError, 'English'): publisher.guard_absent(self.source, {'en/a.md': {}}, True)
+        publisher.guard_absent(self.source, {'en/a.md': {}}, True)
         with patch.object(Path, 'iterdir', side_effect=PermissionError('denied')):
             with self.assertRaises(PermissionError): publisher.guard_absent(self.source, old, True)
         with patch('sys.argv', ['blog-publish', '--dry-run']), patch.object(publisher.os.path, 'ismount', return_value=False):
             with self.assertRaisesRegex(ValueError, 'NAS'): publisher.main()
 
     def test_academic_golden_old_converter(self):
-        # Compare relevant old source expressions without executing the old script.
-        import ast
-        def functions(path):
-            return {n.name: n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef)}
-        old = functions(Path('/home/nanyeon99/bin/blog-publish'))
-        new = functions(ROOT/'tools/blog-publish')
-        self.assertEqual(ast.dump(old['slugify'], include_attributes=False), ast.dump(new['slugify'], include_attributes=False))
-        def academic_branch(tree):
-            return next(n.body for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "kind == 'academic'")
-        self.assertEqual(ast.dump(ast.Module(body=academic_branch(old['convert']), type_ignores=[])), ast.dump(ast.Module(body=academic_branch(new['convert']), type_ignores=[])))
-        def front_assignment(tree):
-            return next(n for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'front')
-        self.assertEqual(ast.dump(front_assignment(old['convert'])), ast.dump(front_assignment(new['convert'])))
-        note(self.source/'2026-11-22-academic.md', '', '[[target|Label]] and ![[figure]]')
-        result = publisher.scan('academic', self.source)
-        self.assertEqual(result['2026-11-22-academic.md'], ('content/blog/academic/index.md', b'---\ntitle: "Example"\ndate: "2026-11-22"\ndraft: false\ntags: []\n---\nLabel and figure\n'))
+        old_path = Path('/home/nanyeon99/bin/blog-publish')
+        if not old_path.exists(): self.skipTest('installed old publisher unavailable')
+        loader = importlib.machinery.SourceFileLoader('old_blog_publish', str(old_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        old = importlib.util.module_from_spec(spec); loader.exec_module(old)
+        old.JSYAML = publisher.JSYAML
+        fixtures = {'none.md': 'plain text', 'false.md': '---\npublish: false\n---\nBody',
+                    'wiki.md': '---\ntitle: Example\ndate: "2026-11-22"\npublish: true\ntags: []\n---\n[[target|Label]] and ![[figure]]',
+                    'A!.md': '---\ntitle: A\ndate: "2026-11-22"\npublish: true\ntags: []\n---\nFirst',
+                    'A?.md': '---\ntitle: A\ndate: "2026-11-22"\npublish: true\ntags: []\n---\nSecond'}
+        for name, content in fixtures.items():
+            path = self.source/name; path.write_text(content)
+            self.assertEqual(old.convert(path, 'academic'), publisher.convert(path, 'academic'))
+        with self.assertRaisesRegex(ValueError, 'published slug collision'): old.scan('academic', self.source)
+        with self.assertRaisesRegex(ValueError, 'published slug collision'): publisher.scan('academic', self.source)
 
     def test_normalized_tags_and_collisions(self):
         note(self.source/'a.md', '', 'Body')
@@ -249,3 +248,67 @@ class SecondReviewRegression(PublisherRegression):
         error = self.scan()[1]['a.md']
         for secret in ('password', 'token', 'secret', 'user'): self.assertNotIn(secret, error)
         self.assertNotIn('secret', publisher.safe_diagnostic('https://u:p@host/x?secret=1'))
+
+class SnapshotRules(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.source = self.root/'source'; self.source.mkdir()
+        note(self.source/'a.md'); note(self.source/'en/a.md')
+        desired, errors, _ = self.scan(); self.assertFalse(errors)
+        self.old = {}
+        for key, (dest, content) in desired.items():
+            target = self.root/dest; target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(content)
+            self.old[key] = {'path': dest, 'hash': publisher.digest(content)}
+    def tearDown(self): self.tmp.cleanup()
+    def scan(self):
+        errors, images = {}, {}
+        posts = publisher.scan('log', self.source, errors, images)
+        return posts, errors, images
+    def changes(self):
+        desired, errors, _ = self.scan(); publisher.recover_pairs(desired, errors, self.old, self.root)
+        return publisher.plan('log', self.root, desired, self.old)
+    def test_korean_true_publishes_update(self):
+        note(self.source/'a.md', '', 'Updated')
+        self.assertEqual([x[0] for x in self.changes()], ['write'])
+    def test_korean_false_withdraws_pair(self):
+        (self.source/'a.md').write_text('---\npublish: false\n---\n')
+        self.assertEqual([x[0] for x in self.changes()], ['remove', 'remove'])
+    def test_korean_absent_withdraws_pair(self):
+        (self.source/'a.md').unlink()
+        self.assertEqual([x[0] for x in self.changes()], ['remove', 'remove'])
+    def test_korean_error_preserves_pair(self):
+        (self.source/'a.md').write_text('---\npublish: "false"\n---\n')
+        self.assertEqual(self.changes(), [])
+    def test_english_error_preserves_pair(self):
+        note(self.source/'a.md', '', 'Updated')
+        (self.source/'en/a.md').write_text('---\npublish: true\n')
+        self.assertEqual(self.changes(), [])
+    def test_english_false_withdraws_english(self):
+        (self.source/'en/a.md').write_text('---\npublish: false\n---\n')
+        self.assertEqual([x[1] for x in self.changes()], ['src/content/posts/en/a.md'])
+    def test_english_absent_withdraws_english(self):
+        (self.source/'en/a.md').unlink()
+        self.assertEqual([x[1] for x in self.changes()], ['src/content/posts/en/a.md'])
+    def test_parser_rejections_and_comments(self):
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'a')
+        for body, expected in [('![x][a]\n\n[a]: images/f/a.jpg', 'imageReference'),
+                               ('[a]: images/f/a.jpg', 'definition'),
+                               ('Text[^a]\n\n[^a]: ![x](images/f/a.jpg)', 'footnote'),
+                               ('![x](images/f/a.jpg "title")', 'title'),
+                               ('![x](images/f/a?secret.jpg)', 'invalid image'),
+                               ('<svg>', 'HTML images')]:
+            note(self.source/'a.md', '', body)
+            self.assertIn(expected, self.scan()[1]['a.md'])
+        note(self.source/'a.md', '', '<!-- <img> -->\n\n`<svg>`')
+        self.assertFalse(self.scan()[1])
+    def test_snapshot_removals_use_same_listing(self):
+        snap = publisher.snapshot(self.source, 'log')
+        old = {f'{n}.md': {} for n in range(3)}
+        for name in old: note(self.source/name)
+        with self.assertRaisesRegex(ValueError, 'sentinel'): publisher.guard_absent(self.source, old, False, snap=snap)
+    def test_tag_collision_rejects_all(self):
+        for name, tag in [('a.md', 'é'), ('b.md', 'é'), ('c.md', 'e\u0301')]:
+            note(self.source/name); path = self.source/name; path.write_text(path.read_text().replace('tags: []', f'tags: ["{tag}"]'))
+        posts, errors, _ = self.scan()
+        for name in ('a.md', 'b.md', 'c.md'): self.assertIn(name, errors); self.assertNotIn(name, posts)

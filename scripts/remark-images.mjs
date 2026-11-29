@@ -2,7 +2,7 @@ export default function remarkImages(imageBase) {
   return (tree) => {
     const definitions = new Map();
     function collect(node) {
-      if (node.type === 'definition') definitions.set(node.identifier.toLowerCase(), node);
+      if (node.type === 'definition' && !definitions.has(node.identifier.toLowerCase())) definitions.set(node.identifier.toLowerCase(), node);
       node.children?.forEach(collect);
     }
     collect(tree);

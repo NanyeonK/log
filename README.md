@@ -20,7 +20,23 @@ rating: 4
 ---
 ```
 
-Use `images/YYYY-MM-DD-slug/NN.jpg` for cover and Markdown body images. Put local images in `public/images/YYYY-MM-DD-slug/`. Both resolve through `PUBLIC_IMAGE_BASE`, defaulting to `/log/images` under the configured site base. `PUBLIC_IMAGE_BASE` is optional for local builds and fixtures. For publisher R2 live operation set `BLOG_IMAGE_PUBLIC_BASE` to that HTTPS URL and `BLOG_IMAGE_REMOTE` to a named rclone path such as `r2:bucket/images`. R2 publication writes absolute image URLs using immutable content-addressed keys; existing objects are never overwritten. When installing the publisher outside this checkout, set `BLOG_LOG_CHECKOUT` to the checkout containing its Node dependencies. Absolute HTTP(S) image URLs remain unchanged. Standalone Markdown image alt text appears as a caption.
+Use `images/YYYY-MM-DD-slug/NN.jpg` for cover and Markdown body images. Put local images in `public/images/YYYY-MM-DD-slug/`. Both resolve through `PUBLIC_IMAGE_BASE`, defaulting to `/log/images` under the configured site base. `PUBLIC_IMAGE_BASE` is optional for local builds and fixtures. For publisher R2 live operation set `BLOG_IMAGE_PUBLIC_BASE` to that HTTPS URL and `BLOG_IMAGE_REMOTE` to a named rclone path such as `r2:bucket/images`. R2 publication writes absolute image URLs using immutable content-addressed keys; existing objects are never overwritten. When installing the publisher outside this checkout, set `BLOG_LOG_CHECKOUT` to the checkout containing its Node dependencies. HTTPS cover URLs remain unchanged. Standalone Markdown image alt text appears as a caption.
+
+## Publisher
+
+Threat model: Exactly one publisher instance runs, under its lock. The R2 bucket prefix is written only by this publisher. Operator-set configuration (environment values, rclone config, site build settings) is trusted and validated only for obvious mistakes. Vault content is owner-written and may be malformed or half-saved; never trust it for paths.
+
+Post body images must use inline `![alt](images/<folder>/<file>)`, without a title. Each folder and filename is one safe segment; extensions: jpg, jpeg, png, webp, gif, avif. Reference images, image definitions, footnote images and image-related HTML are rejected. Cover uses the same path form or an HTTPS URL. `publish` must be a YAML boolean.
+
+### Go-live runbook
+
+Merging this branch removes the category route required by the installed publisher in live mode. Merge to main and replace `~/bin/blog-publish` as one go-live step, after owner approval.
+
+1. Review branch and offline checks; obtain owner approval for the combined go-live.
+2. Merge this branch to site `main` and update the site checkout.
+3. Install the reviewed `tools/blog-publish` and `tools/markdown-images.mjs` together; set `BLOG_LOG_CHECKOUT` to the updated site checkout containing dependencies and helper.
+4. Set `BLOG_IMAGE_SINK=repo`, or set `BLOG_IMAGE_SINK=r2`, `BLOG_IMAGE_REMOTE=r2:bucket/images`, and `BLOG_IMAGE_PUBLIC_BASE=https://your-image-host/path`. Set site `PUBLIC_IMAGE_BASE` to the corresponding HTTPS base when needed. Configure rclone credentials separately; do not put secrets in these values.
+5. Run publisher dry-run, inspect errors and planned changes, then run live after owner approval. Verify deployed posts and image delivery.
 
 ## Build
 
