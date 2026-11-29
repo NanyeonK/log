@@ -1,0 +1,7 @@
+---
+import Base from '../../layouts/Base.astro';
+import PostList from '../../components/PostList.astro';
+import { getPublished } from '../../lib/media';
+const posts = await getPublished('en');
+---
+<Base lang="en"><PostList posts={posts} lang="en" /></Base>

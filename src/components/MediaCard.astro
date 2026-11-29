@@ -1,34 +1,14 @@
 ---
-import type { CardModel } from '../lib/media';
-
-interface Props {
-  card: CardModel;
-  index?: number;
-}
-
-const { card, index = 0 } = Astro.props;
-const delay = `${Math.min(index, 11) * 60}ms`;
+import { formatDate, languageOf, postUrl, tagUrl, type Post } from '../lib/media';
+import { imageUrl } from '../lib/images';
+interface Props { entry: Post; }
+const { entry } = Astro.props;
+const { title, summary, date, tags, cover } = entry.data;
+const lang = languageOf(entry);
 ---
-
-<article class="media-card reveal" style={`--delay:${delay}`}>
-  <a href={card.href}>
-    <div class={`cover ${card.aspect === 'square' ? 'ar-square' : 'ar-poster'}`}>
-      <img
-        src={card.cover}
-        alt={`${card.title} 커버`}
-        loading="lazy"
-        decoding="async"
-        transition:name={card.transitionName}
-      />
-    </div>
-    <div class="meta">
-      <span class="kind">{card.kindLabel}</span>
-      <h3>{card.title}</h3>
-      <p class="byline">
-        {card.creator}{card.year ? ` · ${card.year}` : ''}{
-          card.rating != null ? <span class="rating"> · ★ {card.rating}/10</span> : ''
-        }
-      </p>
-    </div>
-  </a>
+<article class="card">
+  {cover && <a href={postUrl(entry)}><img class="card-cover" src={imageUrl(cover)} alt="" loading="lazy" /></a>}
+  <h2><a href={postUrl(entry)}>{title}</a></h2>
+  {summary && <p class="summary">{summary}</p>}
+  <p class="meta"><time datetime={date.toISOString()}>{formatDate(date)}</time>{tags.map((tag) => <> · <a href={tagUrl(tag, lang)}>{tag}</a></>)}</p>
 </article>

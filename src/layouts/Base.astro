@@ -1,90 +1,29 @@
 ---
-import { ClientRouter } from 'astro:transitions';
+import { strings, type Lang } from '../lib/i18n';
+import { homeUrl, postUrl, type Post } from '../lib/media';
 import { withBase } from '../lib/url';
-import { getCategories, categoryLabel, categorySlugs } from '../lib/media';
 import '../styles/global.css';
-
-interface Props {
-  title?: string;
-  description?: string;
-}
-
-const { title = '듣고, 보고, 읽은 것들', description = '연찬의 기록' } = Astro.props;
-const categories = await getCategories();
-const slugs = categorySlugs(categories);
-const nav = categories.map((category) => ({
-  href: withBase(`/categories/${slugs.get(category)}/`), label: categoryLabel(category),
-}));
-const current = Astro.url.pathname;
+interface Props { lang: Lang; title?: string; paired?: Post; }
+const { lang, title, paired } = Astro.props;
+const other = lang === 'ko' ? 'en' : 'ko';
+const otherUrl = paired ? postUrl(paired) : homeUrl(other);
 ---
-
-<html lang="ko">
+<html lang={lang}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content={description} />
     <link rel="icon" type="image/svg+xml" href={withBase('/favicon.svg')} />
-    <title>{title}</title>
-    <ClientRouter />
-    <script is:inline>
-      // 다크모드 + js 플래그: FOUC 방지 위해 inline. View Transitions 스왑 후에도 재적용.
-      (function () {
-        const apply = () => {
-          const saved = localStorage.getItem('theme');
-          const theme =
-            saved ?? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-          document.documentElement.dataset.theme = theme;
-          document.documentElement.classList.add('js');
-        };
-        apply();
-        document.addEventListener('astro:after-swap', apply);
-      })();
-    </script>
+    <title>{title ? `${title} — ${strings[lang].site}` : strings[lang].site}</title>
   </head>
   <body>
-    <header class="site-header">
-      <div class="wrap">
-        <a class="wordmark" href={withBase('/')}>듣다<span>·</span>보다<span>·</span>읽다</a>
-        <nav class="site-nav">
-          {nav.map((item) => (
-            <a href={item.href} aria-current={current.startsWith(item.href) ? 'page' : undefined}>
-              {item.label}
-            </a>
-          ))}
-          <button id="theme-toggle" aria-label="다크모드 전환">
-            <span class="moon">☾</span><span class="sun">☀</span>
-          </button>
-        </nav>
-      </div>
-    </header>
-
-    <main class="wrap">
-      <slot />
-    </main>
-
-    <footer class="site-footer">
-      <div class="wrap">© {new Date().getFullYear()} Yeonchan — 기록</div>
-    </footer>
-
-    <script>
-      import { initMotion, destroyMotion } from '../scripts/motion';
-
-      function initThemeToggle() {
-        document.getElementById('theme-toggle')?.addEventListener('click', () => {
-          const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-          document.documentElement.dataset.theme = next;
-          localStorage.setItem('theme', next);
-        });
-      }
-
-      document.addEventListener('astro:page-load', () => {
-        initThemeToggle();
-        initMotion();
-      });
-      // View Transitions 스왑 직전: 이전 페이지의 ScrollTrigger/리스너 정리
-      document.addEventListener('astro:before-swap', () => {
-        destroyMotion();
-      });
-    </script>
+    <header class="site-header"><div class="header-inner">
+      <a class="wordmark" href={homeUrl(lang)}>{strings[lang].site}</a>
+      <nav aria-label={strings[lang].language} class="languages">
+        <a href={lang === 'ko' ? Astro.url.pathname : otherUrl} lang="ko" aria-current={lang === 'ko' ? 'page' : undefined}>한국어</a>
+        <span aria-hidden="true"> · </span>
+        <a href={lang === 'en' ? Astro.url.pathname : otherUrl} lang="en" aria-current={lang === 'en' ? 'page' : undefined}>EN</a>
+      </nav>
+    </div></header>
+    <main><slot /></main>
   </body>
 </html>

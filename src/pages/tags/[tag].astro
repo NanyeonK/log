@@ -1,0 +1,8 @@
+---
+import Base from '../../layouts/Base.astro';
+import PostList from '../../components/PostList.astro';
+import { tagPaths } from '../../lib/media';
+export const getStaticPaths = () => tagPaths('ko');
+const { tag, posts } = Astro.props;
+---
+<Base lang="ko" title={tag}><div class="list-heading"><h1>{tag}</h1></div><PostList posts={posts} lang="ko" /></Base>

@@ -1,42 +1,26 @@
 import { getCollection, type CollectionEntry } from 'astro:content';
 import { withBase } from './url';
-import { createHash } from 'node:crypto';
-export interface CardModel {
-  kindLabel: string; href: string; transitionName: string; title: string;
-  creator: string; year?: number; cover: string; rating?: number; date: Date;
-  aspect: 'square' | 'poster';
+import type { Lang } from './i18n';
+export type Post = CollectionEntry<'posts'>;
+export const languageOf = (entry: Post): Lang => entry.id.startsWith('en/') ? 'en' : 'ko';
+export const slugOf = (entry: Post) => entry.id.replace(/^en\//, '');
+export const homeUrl = (lang: Lang) => withBase(lang === 'en' ? '/en/' : '/');
+export const postUrl = (entry: Post) => withBase(`${languageOf(entry) === 'en' ? '/en' : ''}/posts/${slugOf(entry).split('/').map(encodeURIComponent).join('/')}/`);
+export const tagUrl = (tag: string, lang: Lang) => withBase(`${lang === 'en' ? '/en' : ''}/tags/${encodeURIComponent(tag)}/`);
+export const formatDate = (date: Date) => date.toISOString().slice(0, 10).replaceAll('-', '.');
+export async function getPublished(lang?: Lang) {
+  const posts = await getCollection('posts', ({ data }) => data.publish);
+  return posts.filter((post) => !lang || languageOf(post) === lang)
+    .sort((a, b) => b.data.date.getTime() - a.data.date.getTime());
 }
-const baseSlug = (category: string) => {
-  const slug = category.normalize('NFKC').trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}._~-]+/gu, '-').replace(/^-|-$/g, '');
-  return !slug || slug === '.' || slug === '..' ? 'category' : slug;
-};
-export function categorySlugs(categories: string[]): Map<string, string> {
-  const result = new Map(categories.map((category) => {
-    const base = baseSlug(category);
-    const suffix = base !== category || /-[0-9a-f]{12}$/.test(category) ? `-${createHash('sha256').update(category).digest('hex').slice(0, 12)}` : '';
-    return [category, base + suffix];
+export async function tagPaths(lang: Lang) {
+  const posts = await getPublished(lang);
+  return [...new Set(posts.flatMap((post) => post.data.tags))].map((tag) => ({ params: { tag }, props: { tag, posts: posts.filter((post) => post.data.tags.includes(tag)) } }));
+}
+export async function postPaths(lang: Lang) {
+  const all = await getPublished();
+  return all.filter((post) => languageOf(post) === lang).map((entry) => ({
+    params: { id: slugOf(entry) },
+    props: { entry, paired: all.find((other) => languageOf(other) !== lang && slugOf(other) === slugOf(entry)) },
   }));
-  if (new Set(result.values()).size !== result.size) throw new Error('Category URL slug collision');
-  return result;
-}
-const categoryLabels = new Map([['book', '책'], ['film', '영화'], ['music', '음악']]);
-export const categoryLabel = (category: string) => categoryLabels.get(category.toLowerCase()) ?? category;
-export async function getPublished() { return getCollection('posts', ({ data }) => data.publish); }
-export function toCard(entry: CollectionEntry<'posts'>): CardModel {
-  const d = entry.data;
-  const kind = d.category.toLowerCase();
-  const fallback = kind === 'music' ? 'music' : kind === 'film' ? 'film' : 'book';
-  return { kindLabel: categoryLabel(d.category), href: withBase(`/posts/${entry.id}/`),
-    transitionName: `cover-${entry.id}`, title: d.title,
-    creator: d.author ?? d.director ?? d.artist ?? '', year: d.year,
-    cover: withBase(d.cover ?? `/covers/placeholder-${fallback}.svg`), rating: d.rating,
-    date: d.date, aspect: kind === 'music' ? 'square' : 'poster' };
-}
-export async function getAllCards() {
-  return (await getPublished()).map(toCard).sort((a, b) => b.date.getTime() - a.date.getTime());
-}
-export async function getCategories() {
-  const categories = [...new Set((await getPublished()).map((entry) => entry.data.category))];
-  categorySlugs(categories);
-  return categories.sort((a, b) => a.localeCompare(b));
 }

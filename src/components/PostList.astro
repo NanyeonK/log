@@ -1,0 +1,8 @@
+---
+import MediaCard from './MediaCard.astro';
+import { strings, type Lang } from '../lib/i18n';
+import type { Post } from '../lib/media';
+interface Props { posts: Post[]; lang: Lang; }
+const { posts, lang } = Astro.props;
+---
+{posts.length ? <div class="card-grid">{posts.map((entry) => <MediaCard entry={entry} />)}</div> : <p class="empty">{strings[lang].empty}</p>}
