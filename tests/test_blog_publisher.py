@@ -49,9 +49,9 @@ class PublisherRegression(unittest.TestCase):
     def test_english_requires_published_korean(self):
         note(self.source/'en/a.md')
         posts, errors, _ = self.scan()
-        self.assertFalse(posts); self.assertIn('Korean source', errors['en/a.md'])
+        self.assertFalse(posts); self.assertFalse(errors)
         note(self.source/'a.md'); (self.source/'a.md').write_text((self.source/'a.md').read_text().replace('publish: true', 'publish: false'))
-        self.assertIn('en/a.md', self.scan()[1])
+        self.assertFalse(self.scan()[0])
     def test_bad_posts_are_isolated(self):
         note(self.source/'ok.md')
         cases = {'missing': ('', '![a](images/f/a.jpg)', 'missing'), 'escape': ('', '![a](images/../a.jpg)', 'invalid image'), 'wiki': ('', '![[image.jpg]]', 'wiki-style'), 'rating': ('rating: 6\n', 'Body', 'rating'), 'unknown': ('category: test\n', 'Body', 'unknown key: category')}
@@ -69,10 +69,10 @@ class PublisherRegression(unittest.TestCase):
         academic = self.root/'academic'; academic.mkdir()
         repo = self.root/'site'; repo.mkdir()
         state = self.root/'state'
-        with patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', state), patch('sys.argv', ['blog-publish', '--dry-run', '--source-log', str(self.source), '--source-academic', str(academic)]), patch.dict(os.environ, {'BLOG_IMAGE_SINK':'r2'}, clear=False), redirect_stdout(io.StringIO()) as output:
+        with patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', state), patch('sys.argv', ['blog-publish', '--dry-run', '--source-log', str(self.source), '--source-academic', str(academic)]), patch.dict(os.environ, {'BLOG_IMAGE_SINK':'r2', 'BLOG_IMAGE_PUBLIC_BASE':'https://images.example'}, clear=False), redirect_stdout(io.StringIO()) as output:
             publisher.main()
         text = output.getvalue()
-        for value in ('log ko: add', 'log en: add', 'f/a.jpg (5 bytes)', 'total: 5 bytes'): self.assertIn(value, text)
+        for value in ('log ko: add', 'log en: add', 'f/5994471abb01-a.jpg (5 bytes)', 'total: 5 bytes'): self.assertIn(value, text)
     def test_repo_transfer_and_hash(self):
         repo = self.root/'repo'; repo.mkdir(); git('init', cwd=repo)
         image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'abc')
@@ -117,13 +117,13 @@ class ReviewRegression(PublisherRegression):
             old[key] = {'path': dest, 'hash': publisher.digest(data)}
         (self.source/'a.md').write_text((self.source/'a.md').read_text().replace('publish: true', 'publish: false'))
         desired, errors, _ = self.scan()
-        self.assertIn('Korean source missing', errors['en/a.md'])
+        self.assertFalse(errors)
         self.assertEqual(len(publisher.plan('log', self.root, desired, old)), 2)
 
     def test_collision_and_symlinked_ancestors(self):
         note(self.source/'A!.md'); note(self.source/'A?.md')
         posts, errors, _ = self.scan()
-        self.assertFalse(posts); self.assertEqual(len(errors), 2)
+        self.assertFalse(posts); self.assertIn('A!.md', errors); self.assertIn('A?.md', errors)
         outside = self.root/'outside'; outside.mkdir()
         parent = self.root/'src/content/posts'; parent.mkdir(parents=True); (parent/'en').symlink_to(outside, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, 'symlink'):
@@ -140,18 +140,16 @@ class ReviewRegression(PublisherRegression):
         self.assertIn('HTML images', self.scan()[1]['bad.md'])
 
     def test_remote_ownership(self):
-        data = b'changed'; old = {'f/a.jpg': publisher.digest(b'original')}
-        def result(hash_value=None, code=0):
-            import json
-            return subprocess.CompletedProcess([], code, json.dumps({'Hashes': {'SHA-256': hash_value}}), '')
-        with patch.object(publisher.subprocess, 'run', return_value=result(code=3)):
-            self.assertEqual(publisher.remote_image_plan({'f/a.jpg': data}, {}, 'r:bucket'), {'f/a.jpg': data})
-        with patch.object(publisher.subprocess, 'run', return_value=result(old['f/a.jpg'])):
-            self.assertEqual(publisher.remote_image_plan({'f/a.jpg': b'original'}, old, 'r:bucket'), {})
-            self.assertTrue(publisher.remote_image_plan({'f/a.jpg': data}, old, 'r:bucket'))
-            with self.assertRaisesRegex(ValueError, 'unmanaged'): publisher.remote_image_plan({'f/a.jpg': data}, {}, 'r:bucket')
-        with patch.object(publisher.subprocess, 'run', return_value=result('a'*64)):
-            with self.assertRaisesRegex(ValueError, 'externally modified'): publisher.remote_image_plan({'f/a.jpg': data}, old, 'r:bucket')
+        binary = self.root/'rclone'
+        binary.write_text('#!/bin/sh\n[ "$1" = lsf ] || exit 9\nif [ "$MISSING" = 1 ]; then exit 3; fi\nprintf "%s" "$LISTING"\n')
+        binary.chmod(0o755)
+        images = {'f/123456789abc-a.jpg': b'content'}
+        with patch.dict(os.environ, {'PATH': str(self.root)+os.pathsep+os.environ['PATH'], 'MISSING':'1'}):
+            self.assertEqual(publisher.remote_image_plan(images, {}, 'r:bucket'), images)
+        with patch.dict(os.environ, {'PATH': str(self.root)+os.pathsep+os.environ['PATH'], 'MISSING':'0', 'LISTING':''}):
+            self.assertEqual(publisher.remote_image_plan(images, {}, 'r:bucket'), images)
+        with patch.dict(os.environ, {'PATH': str(self.root)+os.pathsep+os.environ['PATH'], 'MISSING':'0', 'LISTING':'123456789abc-a.jpg\n'}):
+            self.assertEqual(publisher.remote_image_plan(images, {}, 'r:bucket'), {})
 
     def test_push_failure_retry_local_bare(self):
         bare = self.root/'origin.git'; work = self.root/'work'; work.mkdir()
@@ -169,3 +167,85 @@ class ReviewRegression(PublisherRegression):
         self.assertNotEqual(result.returncode, 0)
         build_then_push(lambda: None)
         self.assertEqual(git('rev-parse', 'HEAD', cwd=work).strip(), subprocess.check_output(['git', '--git-dir', str(bare), 'rev-parse', 'refs/heads/main'], text=True).strip())
+
+class SecondReviewRegression(PublisherRegression):
+    def test_content_addressed_urls_and_source_unchanged(self):
+        image = self.source/'images/f/a#b.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'abc')
+        body = '![x](images/f/a#b.jpg)\n\n![y][photo]\n\n[photo]: images/f/a#b.jpg'
+        note(self.source/'a.md', 'cover: images/f/a#b.jpg\n', body)
+        note(self.source/'en/a.md', '', body)
+        before = (self.source/'a.md').read_bytes()
+        posts, errors, images = self.scan(); self.assertFalse(errors)
+        keys = publisher.prepare_r2(posts, images, 'https://cdn.example/base')
+        self.assertEqual(list(keys), ['f/ba7816bf8f01-a#b.jpg'])
+        for _, content in posts.values():
+            self.assertIn(b'https://cdn.example/base/f/ba7816bf8f01-a%23b.jpg', content)
+            self.assertNotIn(b'](images/', content)
+        self.assertEqual(before, (self.source/'a.md').read_bytes())
+        for base in ('https://user:pass@host', 'https://host/?secret=x', 'https://host/#x', 'http://host'):
+            with self.assertRaises(ValueError): publisher.prepare_r2({}, images, base)
+
+    def test_pair_errors_and_withdrawal(self):
+        note(self.source/'a.md'); note(self.source/'en/a.md')
+        posts, _, _ = self.scan(); old = {}
+        for key, (dest, data) in posts.items():
+            target = self.root/dest; target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(data)
+            old[key] = {'path':dest, 'hash':publisher.digest(data)}
+        (self.source/'a.md').write_text('---\nbad: [\n---\n')
+        desired, errors, _ = self.scan(); publisher.recover_pairs(desired, errors, old, self.root)
+        self.assertEqual(publisher.plan('log', self.root, desired, old), [])
+        (self.source/'a.md').write_text('---\npublish: false\n---\n')
+        (self.source/'en/a.md').write_text('---\nbad: [\n---\n')
+        desired, errors, _ = self.scan(); publisher.recover_pairs(desired, errors, old, self.root)
+        self.assertEqual(len(publisher.plan('log', self.root, desired, old)), 2)
+        (self.source/'a.md').write_text('---\npublish: true\n')
+        desired, errors, _ = self.scan(); publisher.recover_pairs(desired, errors, old, self.root)
+        self.assertEqual(publisher.plan('log', self.root, desired, old), [])
+
+    def test_source_guards(self):
+        old = {f'{n}.md': {} for n in range(3)}
+        with self.assertRaisesRegex(ValueError, 'sentinel'): publisher.guard_absent(self.source, old, False)
+        (self.source/'_TEMPLATE-log.md').write_text('template')
+        with self.assertRaisesRegex(ValueError, 'more than 2'): publisher.guard_absent(self.source, old, False)
+        publisher.guard_absent(self.source, old, True)
+        with self.assertRaisesRegex(ValueError, 'English'): publisher.guard_absent(self.source, {'en/a.md': {}}, True)
+        with patch.object(Path, 'iterdir', side_effect=PermissionError('denied')):
+            with self.assertRaises(PermissionError): publisher.guard_absent(self.source, old, True)
+        with patch('sys.argv', ['blog-publish', '--dry-run']), patch.object(publisher.os.path, 'ismount', return_value=False):
+            with self.assertRaisesRegex(ValueError, 'NAS'): publisher.main()
+
+    def test_academic_golden_old_converter(self):
+        # Compare relevant old source expressions without executing the old script.
+        import ast
+        def functions(path):
+            return {n.name: n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef)}
+        old = functions(Path('/home/nanyeon99/bin/blog-publish'))
+        new = functions(ROOT/'tools/blog-publish')
+        self.assertEqual(ast.dump(old['slugify'], include_attributes=False), ast.dump(new['slugify'], include_attributes=False))
+        def academic_branch(tree):
+            return next(n.body for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "kind == 'academic'")
+        self.assertEqual(ast.dump(ast.Module(body=academic_branch(old['convert']), type_ignores=[])), ast.dump(ast.Module(body=academic_branch(new['convert']), type_ignores=[])))
+        def front_assignment(tree):
+            return next(n for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'front')
+        self.assertEqual(ast.dump(front_assignment(old['convert'])), ast.dump(front_assignment(new['convert'])))
+        note(self.source/'2026-11-22-academic.md', '', '[[target|Label]] and ![[figure]]')
+        result = publisher.scan('academic', self.source)
+        self.assertEqual(result['2026-11-22-academic.md'], ('content/blog/academic/index.md', b'---\ntitle: "Example"\ndate: "2026-11-22"\ndraft: false\ntags: []\n---\nLabel and figure\n'))
+
+    def test_normalized_tags_and_collisions(self):
+        note(self.source/'a.md', '', 'Body')
+        p = self.source/'a.md'; p.write_text(p.read_text().replace('tags: []', 'tags: ["e\\u0301"]'))
+        posts, errors, _ = self.scan(); self.assertFalse(errors); self.assertIn('é'.encode(), posts['a.md'][1])
+        p.write_text(p.read_text().replace('["e\\u0301"]', '["e\\u0301", "é"]'))
+        self.assertIn('collide', self.scan()[1]['a.md'])
+
+    def test_html_code_and_redaction(self):
+        note(self.source/'a.md', '', '```html\n<img>\n```\n\n`<iframe>`')
+        self.assertFalse(self.scan()[1])
+        for tag in ('img', 'image', 'svg', 'picture', 'source', 'object', 'embed', 'iframe'):
+            note(self.source/'a.md', '', '<'+tag+'>')
+            self.assertIn('HTML images', self.scan()[1]['a.md'])
+        note(self.source/'a.md', '', '![x](https://user:password@example.test/a?token=secret)')
+        error = self.scan()[1]['a.md']
+        for secret in ('password', 'token', 'secret', 'user'): self.assertNotIn(secret, error)
+        self.assertNotIn('secret', publisher.safe_diagnostic('https://u:p@host/x?secret=1'))

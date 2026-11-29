@@ -20,7 +20,7 @@ rating: 4
 ---
 ```
 
-Use `images/YYYY-MM-DD-slug/NN.jpg` for cover and Markdown body images. Put local images in `public/images/YYYY-MM-DD-slug/`. Both resolve through `PUBLIC_IMAGE_BASE`, defaulting to `/log/images` under the configured site base. Set GitHub Actions repository variable `PUBLIC_IMAGE_BASE` to the public bucket URL; an empty variable uses the in-repo path. For publisher R2 live operation set `BLOG_IMAGE_PUBLIC_BASE` to that HTTPS URL and `BLOG_IMAGE_REMOTE` to a named rclone path such as `r2:bucket/images`. The publisher checks remote SHA-256 ownership before upload. When installing the publisher outside this checkout, set `BLOG_LOG_CHECKOUT` to the checkout containing its Node dependencies. Absolute HTTP(S) image URLs remain unchanged. Standalone Markdown image alt text appears as a caption.
+Use `images/YYYY-MM-DD-slug/NN.jpg` for cover and Markdown body images. Put local images in `public/images/YYYY-MM-DD-slug/`. Both resolve through `PUBLIC_IMAGE_BASE`, defaulting to `/log/images` under the configured site base. `PUBLIC_IMAGE_BASE` is optional for local builds and fixtures. For publisher R2 live operation set `BLOG_IMAGE_PUBLIC_BASE` to that HTTPS URL and `BLOG_IMAGE_REMOTE` to a named rclone path such as `r2:bucket/images`. R2 publication writes absolute image URLs using immutable content-addressed keys; existing objects are never overwritten. When installing the publisher outside this checkout, set `BLOG_LOG_CHECKOUT` to the checkout containing its Node dependencies. Absolute HTTP(S) image URLs remain unchanged. Standalone Markdown image alt text appears as a caption.
 
 ## Build
 

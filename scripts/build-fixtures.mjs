@@ -19,12 +19,12 @@ try {
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`Fixture build exited with status ${result.status}`);
   try {
-    await Promise.all(['index.html', 'en/index.html', 'posts/index/index.html', 'en/posts/index/index.html', 'tags/~2E~2E/index.html', 'tags/~25/index.html', 'tags/기록/index.html'].map((page) => access(path.join(output, page))));
+    await Promise.all(['index.html', 'en/index.html', 'posts/index/index.html', 'en/posts/index/index.html', 'tags/~2E~2E/index.html', 'tags/~25/index.html', 'tags/기록/index.html', 'tags/é/index.html'].map((page) => access(path.join(output, page))));
   } catch {
     throw new Error('Fixture build did not generate both home pages');
   }
   const html = await readFile(path.join(output, 'posts/index/index.html'), 'utf8');
-  for (const expected of ['01%23cover.jpg', 'Quoted &#x26; caption', '<figcaption', '/log/tags/~25/']) {
+  for (const expected of ['01%23cover.jpg', 'Quoted &#x26; caption', 'Reference &#x26; caption', '<figcaption', '/log/tags/~25/', '/log/tags/%C3%A9/']) {
     if (!html.includes(expected)) throw new Error(`Missing rendered fixture: ${expected}`);
   }
   await rm(path.join(root, 'dist-fixtures'), { recursive: true, force: true });

@@ -15,7 +15,7 @@ export default function remarkImages(imageBase) {
         }
         if (child.type === 'image' && child.url.startsWith('images/')) child.url = `${imageBase}/${child.url.slice(7).split('/').map(encodeURIComponent).join('/')}`;
         visit(child);
-        const imageOf = (part) => part.type === 'image' ? part : part.type === 'link' && part.children.length === 1 && part.children[0].type === 'image' ? part.children[0] : null;
+        const imageOf = (part) => part.type === 'image' ? part : ['link', 'linkReference'].includes(part.type) && part.children.length === 1 && part.children[0].type === 'image' ? part.children[0] : null;
         if (child.type !== 'paragraph' || !child.children.some(imageOf)) return [child];
         const blocks = [];
         let inline = [];

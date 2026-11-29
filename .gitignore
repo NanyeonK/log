@@ -27,3 +27,4 @@ pnpm-debug.log*
 dist-fixtures/
 .fixture-work-*/
 tests/__pycache__/
+__pycache__/

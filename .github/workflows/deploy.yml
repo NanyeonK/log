@@ -26,8 +26,6 @@ jobs:
         uses: actions/checkout@v4
       - name: Install, build, and upload site
         uses: withastro/action@v3
-        env:
-          PUBLIC_IMAGE_BASE: ${{ vars.PUBLIC_IMAGE_BASE }}
         with:
           node-version: 24
 

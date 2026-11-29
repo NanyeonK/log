@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from urllib.parse import quote, urlsplit
 
 HOME = Path.home()
 REPOS = {'academic': HOME/'project/nanyeonk.github.io', 'log': HOME/'project/log'}
@@ -35,7 +36,7 @@ def cmd(*args, cwd=None, input=None, check=True):
 def parse(text):
     match = re.match(r'\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)', text, re.S)
     if not match:
-        return {}, text
+        raise ValueError('missing or incomplete front matter')
     script = "const y=require(process.argv[1]);let s='';process.stdin.on('data',x=>s+=x);process.stdin.on('end',()=>{try{console.log(JSON.stringify(y.load(s)));}catch(e){console.error(e.message);process.exit(1)}})"
     result = cmd('node', '-e', script, str(JSYAML), input=match.group(1))
     data = json.loads(result)
@@ -67,6 +68,9 @@ def convert(path, kind, parsed=None):
         out = {'title': title, 'date': date, 'draft': False, 'tags': tags}
         dest = f'content/blog/{slug}/index.md'
     else:
+        normalized = [unicodedata.normalize('NFC', tag) for tag in tags]
+        if len(set(normalized)) != len(normalized): raise ValueError('tags collide after NFC normalization')
+        tags = normalized
         allowed = {'title', 'date', 'tags', 'publish', 'summary', 'cover', 'work', 'author', 'director', 'artist', 'place', 'location', 'visited', 'tool', 'platform', 'year', 'rating', 'tracks'}
         unknown = data.keys() - allowed
         if unknown: raise ValueError(f"unknown key: {sorted(unknown)[0]}")
@@ -89,6 +93,14 @@ def convert(path, kind, parsed=None):
 
 def digest(data): return hashlib.sha256(data).hexdigest()
 
+def safe_diagnostic(value):
+    def redact(match):
+        try:
+            u = urlsplit(match.group())
+            return u.scheme + '://' + (u.hostname or '[redacted]') + u.path
+        except ValueError: return '[redacted URL]'
+    return re.sub(r'[A-Za-z][A-Za-z0-9+.-]*://[^\s\"\'<>]+', redact, str(value))
+
 def load_state():
     p = DEFAULT/'state.json'
     if not p.exists(): return {'version': 1, 'academic': {}, 'log': {}}
@@ -107,16 +119,16 @@ def save_json(path, value):
 
 def image_refs(path, source, parsed=None):
     data, body = parsed if parsed is not None else parse(path.read_text(encoding='utf-8'))
-    if re.search(r'<\s*(?:img|picture|source)\b', body, re.I): raise ValueError('HTML images are not supported')
-    script = """const {fromMarkdown}=await import(process.argv[1]); let s=''; for await (const c of process.stdin) s+=c; const tree=fromMarkdown(s), defs={}, refs=[]; function walk(n){if(n.type==='definition') defs[n.identifier.toLowerCase()]=n.url; if(n.children)n.children.forEach(walk)} walk(tree); function collect(n){if(n.type==='image')refs.push(n.url); if(n.type==='imageReference')refs.push(defs[n.identifier.toLowerCase()] || ''); if(n.children)n.children.forEach(collect)} collect(tree); console.log(JSON.stringify(refs));"""
-    refs = json.loads(cmd('node', '--input-type=module', '-e', script, MARKDOWN.as_uri(), input=body))
+    script = """const {fromMarkdown}=await import(process.argv[1]); let s=''; for await (const c of process.stdin) s+=c; const tree=fromMarkdown(s), defs={}, refs=[]; function walk(n){if(n.type==='definition') defs[n.identifier.toLowerCase()]=n.url; if(n.children)n.children.forEach(walk)} walk(tree); function collect(n){if(n.type==='html' && /<\\s*\\/?\\s*(?:img|image|svg|picture|source|object|embed|iframe)\\b/i.test(n.value)) throw Error('HTML images are not supported'); if(n.type==='image')refs.push(n.url); if(n.type==='imageReference')refs.push(defs[n.identifier.toLowerCase()] || ''); if(n.children)n.children.forEach(collect)} collect(tree); console.log(JSON.stringify(refs));"""
+    try: refs = json.loads(cmd('node', '--input-type=module', '-e', script, MARKDOWN.as_uri(), input=body))
+    except ValueError: raise ValueError('HTML images are not supported or Markdown parsing failed')
     cover = data.get('cover')
     if cover and not re.match(r'^https?://', cover): refs.append(cover)
     found = {}
     root = source/'images'
     for ref in refs:
         if not re.fullmatch(r'images/[^/\\]+/[^/\\]+\.(?:jpe?g|png|webp|gif|avif)', ref, re.I) or any(x in ('.', '..') for x in ref.split('/')):
-            raise ValueError(f'invalid image reference: {ref}')
+            raise ValueError('invalid image reference (URL details redacted)')
         image = source/ref
         if any(p.is_symlink() for p in (root, image.parent, image)) or not image.is_file() or not image.resolve().is_relative_to(root.resolve()):
             raise ValueError(f'missing, symlinked or unsafe image: {ref}')
@@ -132,12 +144,12 @@ def image_refs(path, source, parsed=None):
     return found
 
 def scan(kind, source, errors=None, images=None):
-    if not source.is_dir(): raise ValueError(f'source unavailable: {source}')
+    if source.is_symlink() or not source.is_dir(): raise ValueError(f'source unavailable: {source}')
     output = {}
-    paths = sorted(source.glob('*.md'))
+    paths = sorted(p for p in source.iterdir() if p.name.endswith('.md'))
     if kind == 'log':
         if (source/'en').is_symlink(): raise ValueError('symlinked source en directory')
-        paths += sorted((source/'en').glob('*.md'))
+        if (source/'en').exists(): paths += sorted(p for p in (source/'en').iterdir() if p.name.endswith('.md'))
     parsed_sources = {}
     image_sources = {}
     for path in paths:
@@ -159,8 +171,8 @@ def scan(kind, source, errors=None, images=None):
             if result:
                 if kind == 'log' and path.parent == source/'en':
                     korean = source/path.name
-                    if korean.is_symlink() or not korean.is_file() or parsed_sources.get(path.name, ({}, ''))[0].get('publish') is not True:
-                        raise ValueError('Korean source missing or not published')
+                    if path.name in (errors or {}): raise ValueError('Korean source has errors')
+                    if not korean.exists() or parsed_sources.get(path.name, ({}, ''))[0].get('publish') is not True: continue
                     if path.name not in output: raise ValueError('Korean source has errors')
                 refs = image_refs(path, source, parsed) if kind == 'log' else {}
                 dest, content = result
@@ -172,12 +184,32 @@ def scan(kind, source, errors=None, images=None):
                         del output[k]
                         errors[k] = f'published slug collision: {dest}'
                     raise ValueError(f'published slug collision: {dest}')
-                if any(f'published slug collision: {dest}' == e for e in errors.values()): raise ValueError(f'published slug collision: {dest}')
+                if errors is not None and any(f'published slug collision: {dest}' == e for e in errors.values()): raise ValueError(f'published slug collision: {dest}')
                 output[key] = (dest, content)
                 image_sources[key] = refs
         except Exception as exc:
             if errors is None or kind != 'log': raise
-            errors[key] = str(exc)
+            errors[key] = safe_diagnostic(exc)
+    if kind == 'log':
+        seen_tags = {}
+        for key, parsed in parsed_sources.items():
+            if key not in output: continue
+            for tag in parsed[0].get('tags', []):
+                normal = unicodedata.normalize('NFC', tag)
+                if normal in seen_tags and seen_tags[normal][0] != tag:
+                    other = seen_tags[normal][1]
+                    errors[key] = errors[other] = 'tags collide after NFC normalization'
+                else: seen_tags[normal] = (tag, key)
+        for key in list(errors or {}):
+            base = key.removeprefix('en/')
+            ko = parsed_sources.get(base)
+            if (ko is not None and ko[0].get('publish') is not True) or (ko is None and base not in errors and not (source/base).exists()):
+                output.pop('en/'+base, None)
+                if key == 'en/'+base: errors.pop(key, None)
+            else:
+                errors.setdefault(base, 'paired source has errors')
+                errors.setdefault('en/'+base, 'paired source has errors')
+                output.pop(base, None); output.pop('en/'+base, None)
     if images is not None:
         for key in output: images.update(image_sources.get(key, {}))
     return output
@@ -208,25 +240,61 @@ def transfer_images(images, sink, repo, remote=None):
         else:
             with tempfile.NamedTemporaryFile() as snapshot:
                 snapshot.write(src); snapshot.flush()
-                result = subprocess.run(['rclone', 'copyto', snapshot.name, remote.rstrip('/') + '/' + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                result = subprocess.run(['rclone', 'copyto', '--immutable', snapshot.name, remote.rstrip('/') + '/' + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if result.returncode: raise ValueError(f'rclone upload failed for {name}; diagnostics redacted')
 
 
 def remote_image_plan(images, old, remote):
     transfers = {}
     for name, data in sorted(images.items()):
-        result = subprocess.run(['rclone', 'lsjson', '--stat', '--hash', '--hash-type', 'SHA-256', remote.rstrip('/') + '/' + name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        if result.returncode == 3:
-            transfers[name] = data
-            continue
+        folder, filename = name.rsplit('/', 1)
+        result = subprocess.run(['rclone', 'lsf', '--files-only', remote.rstrip('/') + '/' + folder], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if result.returncode == 3: transfers[name] = data; continue
         if result.returncode: raise ValueError(f'rclone inspection failed for {name}; diagnostics redacted')
-        try:
-            hashes = json.loads(result.stdout)['Hashes']
-            remote_hash = next(v for k, v in hashes.items() if k.lower().replace('-', '') == 'sha256')
-        except (ValueError, KeyError, TypeError, StopIteration): raise ValueError(f'remote digest unavailable for {name}')
-        if name not in old or remote_hash.lower() != old[name].lower(): raise ValueError(f'refusing unmanaged or externally modified remote image: {name}')
-        if digest(data) != old[name]: transfers[name] = data
+        if filename not in result.stdout.splitlines(): transfers[name] = data
     return transfers
+
+def prepare_r2(desired, images, base):
+    public = urlsplit(base)
+    if public.scheme != 'https' or not public.hostname or public.username is not None or public.password is not None or public.query or public.fragment:
+        raise ValueError('BLOG_IMAGE_PUBLIC_BASE must be HTTPS without userinfo, query or fragment')
+    keys = {name: name.rsplit('/', 1)[0] + '/' + digest(data)[:12] + '-' + name.rsplit('/', 1)[1] for name, data in images.items()}
+    urls = {'images/' + name: base.rstrip('/') + '/' + '/'.join(quote(part, safe='') for part in key.split('/')) for name, key in keys.items()}
+    script = """const {fromMarkdown}=await import(process.argv[1]); let s='';for await(const c of process.stdin)s+=c;const {body,urls}=JSON.parse(s),tree=fromMarkdown(body),defs={},edits=[];function walk(n){if(n.type==='definition')defs[n.identifier.toLowerCase()]=n.url;n.children?.forEach(walk)}walk(tree);function visit(n){let u=n.type==='image'?n.url:n.type==='imageReference'?defs[n.identifier.toLowerCase()]:null;if(u && urls[u]){let alt=(n.alt||'').replaceAll('\\\\','\\\\\\\\').replaceAll(']','\\\\]');let title=n.title?' '+JSON.stringify(n.title):'';edits.push([n.position.start.offset,n.position.end.offset,'!['+alt+']('+urls[u]+title+')'])}n.children?.forEach(visit)}visit(tree);let out=body;for(const [a,b,v] of edits.sort((x,y)=>y[0]-x[0]))out=out.slice(0,a)+v+out.slice(b);console.log(JSON.stringify(out));"""
+    for key, (dest, content) in list(desired.items()):
+        data, body = parse(content.decode())
+        if data.get('cover') in urls: data['cover'] = urls[data['cover']]
+        body = json.loads(cmd('node', '--input-type=module', '-e', script, MARKDOWN.as_uri(), input=json.dumps({'body': body, 'urls': urls})))
+        front = '\n'.join(f'{k}: {json.dumps(v, ensure_ascii=False)}' for k, v in data.items())
+        desired[key] = (dest, ('---\n' + front + '\n---\n' + body).encode())
+    return {keys[name]: data for name, data in images.items()}
+
+def guard_absent(source, old, allow_mass, other_missing=0):
+    if not old and not other_missing: return
+    if source.is_symlink() or not source.is_dir(): raise ValueError('log source directory unavailable')
+    root = list(source.iterdir())
+    en = source/'en'
+    if any(k.startswith('en/') for k in old):
+        if en.is_symlink() or not en.is_dir(): raise ValueError('English source directory unavailable')
+        english = list(en.iterdir())
+    else: english = list(en.iterdir()) if en.exists() else []
+    present = {p.name for p in root} | {'en/'+p.name for p in english}
+    missing = set(old) - present
+    if (missing or other_missing) and not any(p.is_file() and p.match('_TEMPLATE-*.md') for p in root): raise ValueError('log source sentinel missing')
+    if len(missing) + other_missing > 2 and not allow_mass: raise ValueError('more than 2 absent posts; use --allow-mass-removal')
+
+def guard_removals(sources, state, allow_mass):
+    academic = sources['academic']
+    if academic.is_symlink() or not academic.is_dir(): raise ValueError('academic source directory unavailable')
+    present = {p.name for p in academic.iterdir()}
+    guard_absent(sources['log'], state['log'], allow_mass, len(set(state['academic']) - present))
+
+def recover_pairs(desired, errors, old, repo):
+    for key in errors:
+        if key in old:
+            item = old[key]
+            data = current(repo, item['path'])
+            if data is not None: desired[key] = (item['path'], data)
 
 def current(repo, dest):
     p = repo/dest
@@ -263,8 +331,6 @@ def build_log(repo):
     node_bin = HOME/'.local/share/fnm/node-versions/v22.22.3/installation/bin'
     if not node_bin.is_dir(): node_bin = HOME/'.local/share/blog-publish-runtime/node_modules/node/bin'
     env['PATH'] = str(node_bin) + os.pathsep + env.get('PATH', '')
-    if env.get('BLOG_IMAGE_SINK', 'r2') == 'r2' and env.get('BLOG_IMAGE_PUBLIC_BASE'):
-        env['PUBLIC_IMAGE_BASE'] = env['BLOG_IMAGE_PUBLIC_BASE']
     for command in (('npm', 'ci', '--no-audit', '--no-fund'), ('npm', 'run', 'build')):
         result = subprocess.run(command, cwd=repo, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode or (command[-1] == 'build' and re.search(r'Duplicate id ["\']', result.stdout, re.I)):
@@ -289,12 +355,13 @@ def push_commit(repo, journal):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--allow-mass-removal', action='store_true')
     ap.add_argument('--source-academic', type=Path, default=SOURCES['academic'])
     ap.add_argument('--source-log', type=Path, default=SOURCES['log'])
     args = ap.parse_args()
     sources = {'academic': args.source_academic, 'log': args.source_log}
     if not args.dry_run and sources != SOURCES: raise ValueError('source overrides are permitted only with --dry-run')
-    if not args.dry_run and not os.path.ismount('/mnt/nas_research'): raise ValueError('NAS is not mounted; refusing removals')
+    if any(sources[k] == SOURCES[k] for k in sources) and not os.path.ismount('/mnt/nas_research'): raise ValueError('NAS is not mounted; refusing removals')
     if not JSYAML.is_dir(): raise ValueError('log npm dependencies are missing; run npm ci in ~/project/log')
     sink = os.environ.get('BLOG_IMAGE_SINK', 'r2')
     remote = os.environ.get('BLOG_IMAGE_REMOTE', '')
@@ -306,12 +373,10 @@ def main():
         state = load_state()
         errors, images = {}, {}
         desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images)}
+        guard_removals(sources, state, args.allow_mass_removal)
+        if sink == 'r2' and images: images = prepare_r2(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', ''))
         for key, error in errors.items(): print(f'[error] {key}: {error}')
-        for key in errors:
-            if key in state['log'] and 'Korean source missing or not published' not in errors[key]:
-                item = state['log'][key]
-                data = current(REPOS['log'], item['path'])
-                if data is not None: desired['log'][key] = (item['path'], data)
+        recover_pairs(desired['log'], errors, state['log'], REPOS['log'])
         old_images = state.get('images', {}).get(image_key, {})
         transfers = repo_image_plan(images, old_images, REPOS['log']) if sink == 'repo' else image_plan(images, old_images)
         for name, path in sorted(transfers.items()): print(f'[dry-run] image {sink}: {name} ({len(path)} bytes)')
@@ -327,20 +392,19 @@ def main():
         preflight_errors, preflight_images = {}, {}
         scan('log', sources['log'], preflight_errors, preflight_images)
         if preflight_images:
-            from urllib.parse import urlparse
-            public = urlparse(os.environ.get('BLOG_IMAGE_PUBLIC_BASE', ''))
-            if public.scheme != 'https' or not public.netloc or not remote or not shutil.which('rclone'): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE, rclone, and HTTPS BLOG_IMAGE_PUBLIC_BASE')
+            if not remote or not shutil.which('rclone'): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE and rclone')
+            prepare_r2({}, preflight_images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', ''))
     DEFAULT.mkdir(parents=True, exist_ok=True)
     with (DEFAULT/'lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = load_state()
         errors, images = {}, {}
         desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images)}
+        guard_removals(sources, state, args.allow_mass_removal)
         for key, error in errors.items(): print(f'[error] {key}: {error}', file=sys.stderr)
         if sink == 'r2' and images:
-            from urllib.parse import urlparse
-            public = urlparse(os.environ.get('BLOG_IMAGE_PUBLIC_BASE', ''))
-            if public.scheme != 'https' or not public.netloc or not remote or not shutil.which('rclone'): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE, rclone, and HTTPS BLOG_IMAGE_PUBLIC_BASE')
+            images = prepare_r2(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', ''))
+            if not remote or not shutil.which('rclone'): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE and rclone')
         # Main must contain the reviewed posts collection before either site is pushed.
         with tempfile.TemporaryDirectory(prefix='blog-publish-') as temp:
             clones = {}
@@ -363,11 +427,8 @@ def main():
             config = (clones['log']/'src/content.config.ts').read_text()
             if 'collections = { posts }' not in config:
                 raise ValueError('log main lacks the reviewed posts collection; live publishing is disabled')
-            for key in errors:
-                if key in state['log'] and 'Korean source missing or not published' not in errors[key]:
-                    item = state['log'][key]
-                    data = current(clones['log'], item['path'])
-                    if data is not None: desired['log'][key] = (item['path'], data)
+            guard_removals(sources, state, args.allow_mass_removal)
+            recover_pairs(desired['log'], errors, state['log'], clones['log'])
             image_states = state.get('images', {}).copy()
             old_images = image_states.get(image_key, {})
             transfers = repo_image_plan(images, old_images, clones['log']) if sink == 'repo' else image_plan(images, old_images)
@@ -387,10 +448,6 @@ def main():
                         path.write_bytes(data)
                     else: path.unlink()
                     cmd('git', 'add', '--', dest, cwd=repo)
-            if sink == 'r2' and images:
-                from urllib.parse import urlparse
-                public = urlparse(os.environ.get('BLOG_IMAGE_PUBLIC_BASE', ''))
-                if public.scheme != 'https' or not public.netloc or not remote or not shutil.which('rclone'): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE, rclone, and HTTPS BLOG_IMAGE_PUBLIC_BASE')
             if sink == 'repo':
                 transfer_images(transfers, sink, clones['log'], remote)
                 plans['log'].extend(('image', 'public/images/' + name, None) for name in transfers)
@@ -419,5 +476,5 @@ def main():
 if __name__ == '__main__':
     try: main()
     except Exception as exc:
-        print(f'blog-publish: {exc}', file=sys.stderr)
+        print(f'blog-publish: {safe_diagnostic(exc)}', file=sys.stderr)
         sys.exit(1)
