@@ -56,7 +56,7 @@ class PublisherRegression(unittest.TestCase):
         note(self.source/'ok.md')
         cases = {'missing': ('', '![a](images/f/a.jpg)', 'missing'), 'escape': ('', '![a](images/../a.jpg)', 'invalid image'), 'wiki': ('', '![[image.jpg]]', 'wiki-style'), 'rating': ('rating: 6\n', 'Body', 'rating'), 'unknown': ('category: test\n', 'Body', 'unknown key: category')}
         for name, (extra, body, _) in cases.items(): note(self.source/(name+'.md'), extra, body)
-        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.symlink_to(self.root/'outside.jpg')
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); (self.root/'outside.jpg').write_bytes(b'outside'); image.symlink_to(self.root/'outside.jpg')
         note(self.source/'symlink.md', '', '![a](images/f/a.jpg)')
         posts, errors, _ = self.scan()
         self.assertIn('ok.md', posts)
@@ -76,16 +76,17 @@ class PublisherRegression(unittest.TestCase):
     def test_repo_transfer_and_hash(self):
         repo = self.root/'repo'; repo.mkdir(); git('init', cwd=repo)
         image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'abc')
-        publisher.transfer_images({'f/a.jpg': image}, 'repo', repo)
+        publisher.transfer_images({'f/a.jpg': image.read_bytes()}, 'repo', repo)
         self.assertEqual((repo/'public/images/f/a.jpg').read_bytes(), b'abc')
-        self.assertFalse(publisher.image_plan({'f/a.jpg': image}, {'f/a.jpg': publisher.digest(b'abc')}))
+        self.assertFalse(publisher.image_plan({'f/a.jpg': image.read_bytes()}, {'f/a.jpg': publisher.digest(b'abc')}))
     def test_r2_fake_rclone(self):
         binary = self.root/'rclone'; calls = self.root/'calls'
         binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\n'); binary.chmod(0o755)
         image = self.source/'a.jpg'; image.write_bytes(b'a')
         with patch.dict(os.environ, {'PATH': str(self.root)+os.pathsep+os.environ['PATH'], 'CALLS': str(calls)}):
-            publisher.transfer_images({'f/a.jpg': image}, 'r2', self.root, 'r2:bucket/images')
-        self.assertEqual(calls.read_text().splitlines(), ['copyto', str(image), 'r2:bucket/images/f/a.jpg'])
+            publisher.transfer_images({'f/a.jpg': image.read_bytes()}, 'r2', self.root, 'r2:bucket/images')
+        self.assertEqual(calls.read_text().splitlines()[0], 'copyto')
+        self.assertEqual(calls.read_text().splitlines()[-1], 'r2:bucket/images/f/a.jpg')
     def test_unmanaged_refused(self):
         note(self.source/'a.md'); desired = self.scan()[0]
         dest, content = desired['a.md']; target = self.root/dest
@@ -106,3 +107,65 @@ class PublisherRegression(unittest.TestCase):
         self.assertTrue(journal.exists())
 
 if __name__ == '__main__': unittest.main()
+
+class ReviewRegression(PublisherRegression):
+    def test_withdraw_published_pair(self):
+        note(self.source/'a.md'); note(self.source/'en/a.md')
+        desired, _, _ = self.scan(); old = {}
+        for key, (dest, data) in desired.items():
+            target = self.root/dest; target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(data)
+            old[key] = {'path': dest, 'hash': publisher.digest(data)}
+        (self.source/'a.md').write_text((self.source/'a.md').read_text().replace('publish: true', 'publish: false'))
+        desired, errors, _ = self.scan()
+        self.assertIn('Korean source missing', errors['en/a.md'])
+        self.assertEqual(len(publisher.plan('log', self.root, desired, old)), 2)
+
+    def test_collision_and_symlinked_ancestors(self):
+        note(self.source/'A!.md'); note(self.source/'A?.md')
+        posts, errors, _ = self.scan()
+        self.assertFalse(posts); self.assertEqual(len(errors), 2)
+        outside = self.root/'outside'; outside.mkdir()
+        parent = self.root/'src/content/posts'; parent.mkdir(parents=True); (parent/'en').symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            publisher.plan('log', self.root, {'en/a': ('src/content/posts/en/a.md', b'x')}, {})
+        (self.source/'en').symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'symlinked source en'): self.scan()
+
+    def test_snapshot_and_html_rejection(self):
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'original')
+        note(self.source/'a.md', '', '![a](images/f/a.jpg)')
+        _, _, images = self.scan(); image.write_bytes(b'changed')
+        self.assertEqual(images['f/a.jpg'], b'original')
+        note(self.source/'bad.md', '', '<img src="images/f/a.jpg">')
+        self.assertIn('HTML images', self.scan()[1]['bad.md'])
+
+    def test_remote_ownership(self):
+        data = b'changed'; old = {'f/a.jpg': publisher.digest(b'original')}
+        def result(hash_value=None, code=0):
+            import json
+            return subprocess.CompletedProcess([], code, json.dumps({'Hashes': {'SHA-256': hash_value}}), '')
+        with patch.object(publisher.subprocess, 'run', return_value=result(code=3)):
+            self.assertEqual(publisher.remote_image_plan({'f/a.jpg': data}, {}, 'r:bucket'), {'f/a.jpg': data})
+        with patch.object(publisher.subprocess, 'run', return_value=result(old['f/a.jpg'])):
+            self.assertEqual(publisher.remote_image_plan({'f/a.jpg': b'original'}, old, 'r:bucket'), {})
+            self.assertTrue(publisher.remote_image_plan({'f/a.jpg': data}, old, 'r:bucket'))
+            with self.assertRaisesRegex(ValueError, 'unmanaged'): publisher.remote_image_plan({'f/a.jpg': data}, {}, 'r:bucket')
+        with patch.object(publisher.subprocess, 'run', return_value=result('a'*64)):
+            with self.assertRaisesRegex(ValueError, 'externally modified'): publisher.remote_image_plan({'f/a.jpg': data}, old, 'r:bucket')
+
+    def test_push_failure_retry_local_bare(self):
+        bare = self.root/'origin.git'; work = self.root/'work'; work.mkdir()
+        git('init', '--bare', '--initial-branch=main', str(bare), cwd=self.root)
+        git('init', '--initial-branch=main', cwd=work)
+        git('config', 'user.name', 'Test', cwd=work); git('config', 'user.email', 'test@example.invalid', cwd=work)
+        git('remote', 'add', 'origin', str(bare), cwd=work)
+        (work/'post').write_text('content'); git('add', 'post', cwd=work); git('commit', '-m', 'test', cwd=work)
+        journal = self.root/'pending.json'; journal.write_text('{}')
+        def build_then_push(build):
+            build(); publisher.push_commit(work, journal)
+        with self.assertRaisesRegex(ValueError, 'failed build'):
+            build_then_push(lambda: (_ for _ in ()).throw(ValueError('failed build')))
+        result = subprocess.run(['git', '--git-dir', str(bare), 'rev-parse', '--verify', 'refs/heads/main'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertNotEqual(result.returncode, 0)
+        build_then_push(lambda: None)
+        self.assertEqual(git('rev-parse', 'HEAD', cwd=work).strip(), subprocess.check_output(['git', '--git-dir', str(bare), 'rev-parse', 'refs/heads/main'], text=True).strip())

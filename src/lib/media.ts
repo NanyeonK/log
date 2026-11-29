@@ -6,7 +6,8 @@ export const languageOf = (entry: Post): Lang => entry.id.startsWith('en/') ? 'e
 export const slugOf = (entry: Post) => entry.id.replace(/^en\//, '');
 export const homeUrl = (lang: Lang) => withBase(lang === 'en' ? '/en/' : '/');
 export const postUrl = (entry: Post) => withBase(`${languageOf(entry) === 'en' ? '/en' : ''}/posts/${slugOf(entry).split('/').map(encodeURIComponent).join('/')}/`);
-export const tagUrl = (tag: string, lang: Lang) => withBase(`${lang === 'en' ? '/en' : ''}/tags/${encodeURIComponent(tag)}/`);
+export const tagSegment = (tag: string) => tag.replaceAll('~', '~7E').replaceAll('%', '~25').replaceAll('.', '~2E');
+export const tagUrl = (tag: string, lang: Lang) => withBase(`${lang === 'en' ? '/en' : ''}/tags/${encodeURIComponent(tagSegment(tag))}/`);
 export const formatDate = (date: Date) => date.toISOString().slice(0, 10).replaceAll('-', '.');
 export async function getPublished(lang?: Lang) {
   const posts = await getCollection('posts', ({ data }) => data.publish);
@@ -15,7 +16,7 @@ export async function getPublished(lang?: Lang) {
 }
 export async function tagPaths(lang: Lang) {
   const posts = await getPublished(lang);
-  return [...new Set(posts.flatMap((post) => post.data.tags))].map((tag) => ({ params: { tag }, props: { tag, posts: posts.filter((post) => post.data.tags.includes(tag)) } }));
+  return [...new Set(posts.flatMap((post) => post.data.tags))].map((tag) => ({ params: { tag: tagSegment(tag) }, props: { tag, posts: posts.filter((post) => post.data.tags.includes(tag)) } }));
 }
 export async function postPaths(lang: Lang) {
   const all = await getPublished();
