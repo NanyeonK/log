@@ -71,12 +71,13 @@ def convert(path, kind, parsed=None):
         out = {'title': title, 'date': date, 'draft': False, 'tags': tags}
         dest = f'content/blog/{slug}/index.md'
     else:
-        normalized = [unicodedata.normalize('NFC', tag) for tag in tags]
-        if len(set(normalized)) != len(normalized): raise ValueError('tags collide after NFC normalization')
-        tags = normalized
+        tags = list(dict.fromkeys(tag for t in tags if (tag := unicodedata.normalize('NFC', t).strip())))
         allowed = {'title', 'date', 'tags', 'publish', 'summary', 'cover', 'work', 'author', 'director', 'artist', 'place', 'location', 'visited', 'tool', 'platform', 'year', 'rating', 'tracks'}
         unknown = data.keys() - allowed
-        if unknown: raise ValueError(f"unknown key: {sorted(unknown)[0]}")
+        if unknown:
+            key = str(next(iter(unknown)))
+            safe = ''.join(c for c in key if c.isalnum() or c in '_-')[:40]
+            raise ValueError(f"unknown key: {safe}")
         if 'tags' not in data: raise ValueError('tags required')
         if any(not tag or '/' in tag or '\\' in tag or any(ord(c) < 32 for c in tag) for tag in tags): raise ValueError('unsupported tag segment')
         for key in allowed - {'title', 'date', 'tags', 'publish', 'year', 'rating', 'tracks'}:
@@ -84,7 +85,6 @@ def convert(path, kind, parsed=None):
         if 'year' in data and (type(data['year']) is not int): raise ValueError('year must be an integer')
         if 'rating' in data and (type(data['rating']) not in (int, float) or not 1 <= data['rating'] <= 5): raise ValueError('rating must be a number from 1 to 5')
         if 'tracks' in data and (not isinstance(data['tracks'], list) or not all(isinstance(t, str) for t in data['tracks'])): raise ValueError('tracks must be a list of strings')
-        if re.search(r'!\[\[', body): raise ValueError('wiki-style image embed is not supported')
         out = data.copy()
         out.update(title=title, date=date, tags=tags, publish=True)
         dest = f'src/content/posts/{"en/" if path.parent.name == "en" else ""}{slug}.md'
@@ -130,8 +130,10 @@ def image_refs(path, source, parsed=None, cache=None):
     refs = []
     for node in markdown(body)['nodes']:
         typ, line = node['type'], node.get('line', '?')
-        if typ == 'html' and re.search(r'<\s*/?\s*(?:img|image|svg|picture|source|object|embed|iframe)\b', re.sub(r'<!--.*?-->', '', node.get('value', ''), flags=re.S), re.I):
-            raise ValueError(f'HTML images at line {line}')
+        if typ == 'html' and not re.fullmatch(r'<!--(?:(?!-->)[\s\S])*-->', node.get('value', '')):
+            raise ValueError(f'raw HTML at line {line}')
+        if typ == 'text' and '![[' in node.get('value', ''):
+            raise ValueError(f'wiki-style image embed at line {line}')
         if typ == 'definition' and node.get('url', '').startswith('images/'):
             raise ValueError(f'image link definition at line {line}')
         if typ == 'imageReference': raise ValueError(f'imageReference at line {line}')
@@ -166,7 +168,11 @@ def image_refs(path, source, parsed=None, cache=None):
     return found
 
 def valid_image(ref):
-    return isinstance(ref, str) and bool(re.fullmatch(r'images/[^/\\?#%\s]+/[^/\\?#%\s]+\.(?:jpe?g|png|webp|gif|avif)', ref, re.I)) and all('..' not in part for part in ref.split('/'))
+    if not isinstance(ref, str): return False
+    parts = ref.split('/')
+    if len(parts) != 3 or parts[0] != 'images': return False
+    if not re.search(r'\.(?:jpe?g|png|webp|gif|avif)$', parts[2], re.I): return False
+    return all(part and '..' not in part and all(c in '._-' or unicodedata.category(c).startswith('L') or unicodedata.category(c) == 'Nd' for c in part) for part in parts[1:])
 
 def snapshot(source, kind):
     if source.is_symlink() or not source.is_dir(): raise ValueError(f'source unavailable: {source}')
@@ -202,6 +208,7 @@ def scan(kind, source, errors=None, images=None, snap=None):
             raw = snap[key]
             if isinstance(raw, Exception): raise raw
             text = raw.decode('utf-8')
+            if kind == 'academic': text = text.replace('\r\n', '\n').replace('\r', '\n')
             parsed = ({}, text) if kind == 'academic' and not re.match(r'\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)', text, re.S) else parse(text)
             parsed_sources[key] = parsed
             result = convert(path, kind, parsed)
@@ -223,22 +230,18 @@ def scan(kind, source, errors=None, images=None, snap=None):
             if kind != 'log': raise
             errors[key] = safe_diagnostic(exc)
     if kind == 'log':
-        groups = {}
-        for key in output:
-            for tag in parsed_sources[key][0].get('tags', []):
-                groups.setdefault(unicodedata.normalize('NFC', tag), {}).setdefault(tag, set()).add(key)
-        for variants in groups.values():
-            if len(variants) > 1:
-                for keys in variants.values():
-                    for key in keys: errors[key] = 'tags collide after NFC normalization'
+        withdrawn = {key for key, parsed in parsed_sources.items() if parsed[0].get('publish') is False}
         for key in list(errors):
             base = key.removeprefix('en/')
-            ko = parsed_sources.get(base)
-            if base not in snap or (base not in errors and ko is not None and ko[0].get('publish') is False):
-                errors.pop('en/'+base, None); output.pop('en/'+base, None)
-            else:
-                errors.setdefault(base, 'paired source has errors'); errors.setdefault('en/'+base, 'paired source has errors')
+            if base not in snap or base in withdrawn:
+                errors.pop(base, None); errors.pop('en/'+base, None)
                 output.pop(base, None); output.pop('en/'+base, None)
+            else:
+                for paired in (base, 'en/'+base):
+                    if paired not in withdrawn:
+                        errors.setdefault(paired, 'paired source has errors')
+                    output.pop(paired, None)
+                for paired in withdrawn: errors.pop(paired, None)
     if images is not None:
         for key in output: images.update(image_sources.get(key, {}))
     return output
@@ -252,9 +255,10 @@ def repo_image_plan(images, old, repo):
         dest = repo/'public/images'/name
         if any(p.is_symlink() for p in (repo/'public', repo/'public/images', dest.parent, dest)):
             raise ValueError(f'symlink image destination: {name}')
-        if dest.exists() and (name not in old or digest(dest.read_bytes()) != old[name]):
+        if dest.exists() and digest(dest.read_bytes()) != digest(source):
             raise ValueError(f'refusing to overwrite unmanaged or externally modified image: {name}')
         if not dest.exists(): transfers[name] = source
+        else: transfers.pop(name, None)
     return transfers
 
 def transfer_images(images, sink, repo, remote=None):
@@ -264,7 +268,10 @@ def transfer_images(images, sink, repo, remote=None):
             if any(p.is_symlink() for p in (repo/'public', repo/'public/images', dest.parent, dest)):
                 raise ValueError(f'symlink image destination: {name}')
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(src)
+            try:
+                with dest.open('xb') as out: out.write(src)
+            except FileExistsError:
+                if digest(dest.read_bytes()) != digest(src): raise ValueError('refusing to overwrite different image')
             cmd('git', 'add', '--', str(dest.relative_to(repo)), cwd=repo)
         else:
             with tempfile.NamedTemporaryFile() as snapshot:
@@ -283,14 +290,10 @@ def remote_image_plan(images, old, remote):
         if filename not in result.stdout.splitlines(): transfers[name] = data
     return transfers
 
-def prepare_r2(desired, images, base):
-    public = urlsplit(base)
-    if public.scheme != 'https' or not public.hostname or public.username is not None or public.password is not None or '?' in base or '#' in base or '\\' in base or any(c.isspace() for c in base):
-        raise ValueError('BLOG_IMAGE_PUBLIC_BASE must be HTTPS without userinfo, query or fragment')
-    try: public.port
-    except ValueError: raise ValueError('invalid BLOG_IMAGE_PUBLIC_BASE port')
+def prepare_images(desired, images, base=None):
+    if base is not None: validate_image_base(base)
     keys = {name: name.rsplit('/', 1)[0] + '/' + digest(data)[:12] + '-' + name.rsplit('/', 1)[1] for name, data in images.items()}
-    urls = {'images/' + name: base.rstrip('/') + '/' + '/'.join(quote(part, safe='') for part in key.split('/')) for name, key in keys.items()}
+    urls = {'images/' + name: (base.rstrip('/') + '/' + '/'.join(quote(part, safe='') for part in key.split('/')) if base is not None else 'images/' + key) for name, key in keys.items()}
     for key, (dest, content) in list(desired.items()):
         data, body = parse(content.decode())
         if data.get('cover') in urls: data['cover'] = urls[data['cover']]
@@ -298,6 +301,13 @@ def prepare_r2(desired, images, base):
         front = '\n'.join(f'{k}: {json.dumps(v, ensure_ascii=False)}' for k, v in data.items())
         desired[key] = (dest, ('---\n' + front + '\n---\n' + body).encode())
     return {keys[name]: data for name, data in images.items()}
+
+def validate_image_base(base):
+    public = urlsplit(base)
+    if public.scheme != 'https' or not public.hostname or public.username is not None or public.password is not None or '?' in base or '#' in base or '\\' in base or any(c.isspace() for c in base):
+        raise ValueError('BLOG_IMAGE_PUBLIC_BASE must be HTTPS without userinfo, query or fragment')
+    try: public.port
+    except ValueError: raise ValueError('invalid BLOG_IMAGE_PUBLIC_BASE port')
 
 def guard_absent(source, old, allow_mass, other_missing=0, snap=None):
     snap = snapshot(source, 'log') if snap is None else snap
@@ -395,8 +405,8 @@ def main():
         snapshots = {k: snapshot(sources[k], k) for k in REPOS}
         desired = {'academic': scan('academic', sources['academic'], snap=snapshots['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
         guard_removals(sources, state, args.allow_mass_removal, snapshots)
-        if sink == 'r2' and images: images = prepare_r2(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', ''))
-        for key, error in errors.items(): print(f'[error] {key}: {error}')
+        if images: images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
+        for key, error in errors.items(): print(f'[error] {safe_diagnostic(key)}: {safe_diagnostic(error)}')
         recover_pairs(desired['log'], errors, state['log'], REPOS['log'])
         old_images = state.get('images', {}).get(image_key, {})
         transfers = repo_image_plan(images, old_images, REPOS['log']) if sink == 'repo' else image_plan(images, old_images)
@@ -417,10 +427,10 @@ def main():
         snapshots = {k: snapshot(sources[k], k) for k in REPOS}
         desired = {'academic': scan('academic', sources['academic'], snap=snapshots['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
         guard_removals(sources, state, args.allow_mass_removal, snapshots)
-        for key, error in errors.items(): print(f'[error] {key}: {error}', file=sys.stderr)
-        if sink == 'r2' and images:
-            images = prepare_r2(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', ''))
-            if not remote or not shutil.which('rclone'): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE and rclone')
+        for key, error in errors.items(): print(f'[error] {safe_diagnostic(key)}: {safe_diagnostic(error)}', file=sys.stderr)
+        if images:
+            images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
+            if sink == 'r2' and (not remote or not shutil.which('rclone')): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE and rclone')
         # Main must contain the reviewed posts collection before either site is pushed.
         with tempfile.TemporaryDirectory(prefix='blog-publish-') as temp:
             clones = {}

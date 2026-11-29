@@ -9,13 +9,13 @@ const tree = unified().use(remarkParse).use(remarkGfm).parse(body);
 const nodes = [], edits = [];
 function walk(node, footnote = false) {
   const inside = footnote || node.type === 'footnoteDefinition';
-  if (['image', 'imageReference', 'definition', 'footnoteDefinition', 'html'].includes(node.type)) {
+  if (['image', 'imageReference', 'definition', 'footnoteDefinition', 'html', 'text'].includes(node.type)) {
     const item = { type: node.type, url: node.url, title: node.title, value: node.value,
       line: node.position?.start.line, footnote, position: node.position };
     if (node.type === 'image') {
       const start = node.position.start.offset, end = node.position.end.offset;
       const raw = body.slice(start, end);
-      const match = raw.match(/\(\s*<?(images\/[^\s<>)]*)>?\s*\)$/);
+      const match = raw.match(/\((images\/[^\s<>)]*)\)$/);
       if (match && match[1] === node.url) {
         const at = start + match.index + match[0].indexOf(match[1]);
         item.urlStart = at; item.urlEnd = at + match[1].length;

@@ -4,14 +4,13 @@ import { loadEnv } from 'vite';
 import remarkImages from './scripts/remark-images.mjs';
 const env = loadEnv(process.env.NODE_ENV || 'production', process.cwd(), 'PUBLIC_');
 const base = '/log';
-const IMAGE_BASE = (process.env.PUBLIC_IMAGE_BASE || env.PUBLIC_IMAGE_BASE || `${base}/images`).replace(/\/+$/, '');
-if (IMAGE_BASE.startsWith('/') && !IMAGE_BASE.startsWith('//')) {
-  if (/[?#\s]/.test(IMAGE_BASE)) throw new Error('Invalid PUBLIC_IMAGE_BASE');
-} else {
-  let url;
-  try { url = new URL(IMAGE_BASE); } catch { throw new Error('Invalid PUBLIC_IMAGE_BASE'); }
-  if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || /[?#\s]/.test(IMAGE_BASE)) throw new Error('Invalid PUBLIC_IMAGE_BASE');
+const rawImageBase = process.env.PUBLIC_IMAGE_BASE ?? env.PUBLIC_IMAGE_BASE ?? `${base}/images`;
+const imageBasePattern = /^(?:\/[^?#]*|https:\/\/[^/@?#]+(?:\/[^?#]*)?)$/;
+const imageBaseMatch = imageBasePattern.exec(rawImageBase);
+if (!imageBaseMatch || imageBaseMatch[0] !== rawImageBase) {
+  throw new Error('Invalid PUBLIC_IMAGE_BASE: expected absolute path or HTTPS URL without query or fragment');
 }
+const IMAGE_BASE = rawImageBase.replace(/\/+$/, '');
 export default defineConfig({
   // GitHub Pages project site: https://nanyeonk.github.io/log/
   cacheDir: process.env.ASTRO_CACHE_DIR || './node_modules/.astro',

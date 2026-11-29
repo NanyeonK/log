@@ -48,13 +48,16 @@ def test_offline_transactions():
             for image in (repo/'dist/images').rglob('*') if (repo/'dist/images').exists() else []:
                 if image.is_file(): built['image:' + image.relative_to(repo/'dist').as_posix()] = image.read_bytes()
         def invoke():
-            with patch.object(publisher, 'REPOS', repos), patch.object(publisher, 'SOURCES', {'academic': academic, 'log': vault}), patch.object(publisher, 'DEFAULT', root/'state'), patch.object(publisher, 'build_log', build), patch.dict(os.environ, env, clear=False), patch('sys.argv', ['blog-publish', '--source-log', str(vault), '--source-academic', str(academic)]): publisher.main()
+            with patch.object(publisher, 'REPOS', repos), patch.object(publisher, 'SOURCES', {'academic': academic, 'log': vault}), patch.object(publisher, 'DEFAULT', root/'state'), patch.object(publisher, 'build_log', build), patch.object(publisher.os.path, 'ismount', return_value=True), patch.dict(os.environ, env, clear=False), patch('sys.argv', ['blog-publish', '--source-log', str(vault), '--source-academic', str(academic)]): publisher.main()
         def tree():
             return run('git', '--git-dir', str(remotes['log']), 'ls-tree', '-r', '--name-only', 'main')
         invoke(); assert 'src/content/posts/a.md' in tree() and 'src/content/posts/en/a.md' in tree()
         assert 'lang="ko"' in built['posts/a/index.html'] and 'lang="en"' in built['en/posts/a/index.html']
-        for name in ('a.jpg', 'b.jpg'):
-            assert '/log/images/f/'+name in built['posts/a/index.html'] and 'image:images/f/'+name in built
+        for data, name in [(b'one', 'a.jpg'), (b'two', 'b.jpg')]:
+            key = publisher.digest(data)[:12]+'-'+name
+            for page in ('posts/a/index.html', 'en/posts/a/index.html'):
+                assert '/log/images/f/'+key in built[page]
+            assert built['image:images/f/'+key] == data
         (vault/'a.md').write_text(text.replace('publish: true', 'publish: false')); invoke()
         assert 'src/content/posts/a.md' not in tree() and 'src/content/posts/en/a.md' not in tree()
         assert 'posts/a/index.html' not in built and 'en/posts/a/index.html' not in built
@@ -68,6 +71,9 @@ def test_offline_transactions():
         assert (root/'state/state.json').read_bytes() == state_before
         assert run('git', '--git-dir', str(remotes['log']), 'rev-parse', 'main') == head_before
         hook.unlink(); invoke(); before = run('git', '--git-dir', str(remotes['log']), 'rev-parse', 'main')
+        assert before != head_before
+        assert 'src/content/posts/a.md' in tree() and 'src/content/posts/en/a.md' in tree()
+        assert 'posts/a/index.html' in built and 'en/posts/a/index.html' in built
         (vault/'a.md').write_text('---\npublish: true\n'); invoke(); assert run('git', '--git-dir', str(remotes['log']), 'rev-parse', 'main') == before
         (vault/'a.md').write_text(text.replace('Example', 'Changed'))
         fake = root/'rclone'; bucket = root/'bucket'; calls = root/'calls'
@@ -89,5 +95,6 @@ elif args[0] == 'copyto':
         for data, name in [(b'one', 'a.jpg'), (b'two', 'b.jpg')]:
             key = publisher.digest(data)[:12]+'-'+name
             assert 'https://cdn.example/images/f/'+key in html
+            assert 'https://cdn.example/images/f/'+key in built['en/posts/a/index.html']
             assert (bucket/'bucket/images/f'/key).read_bytes() == data
         invoke(); assert len(calls.read_text().splitlines()) == 2

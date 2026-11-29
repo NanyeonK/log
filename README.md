@@ -20,13 +20,13 @@ rating: 4
 ---
 ```
 
-Use `images/YYYY-MM-DD-slug/NN.jpg` for cover and Markdown body images. Put local images in `public/images/YYYY-MM-DD-slug/`. Both resolve through `PUBLIC_IMAGE_BASE`, defaulting to `/log/images` under the configured site base. `PUBLIC_IMAGE_BASE` is optional for local builds and fixtures. For publisher R2 live operation set `BLOG_IMAGE_PUBLIC_BASE` to that HTTPS URL and `BLOG_IMAGE_REMOTE` to a named rclone path such as `r2:bucket/images`. R2 publication writes absolute image URLs using immutable content-addressed keys; existing objects are never overwritten. When installing the publisher outside this checkout, set `BLOG_LOG_CHECKOUT` to the checkout containing its Node dependencies. HTTPS cover URLs remain unchanged. Standalone Markdown image alt text appears as a caption.
+Use `images/YYYY-MM-DD-slug/NN.jpg` for cover and Markdown body images. Put local images in `public/images/YYYY-MM-DD-slug/`. Both resolve through `PUBLIC_IMAGE_BASE`, defaulting to `/log/images` under the configured site base. `PUBLIC_IMAGE_BASE` is optional for local builds and fixtures. For publisher R2 live operation set `BLOG_IMAGE_PUBLIC_BASE` to that HTTPS URL and `BLOG_IMAGE_REMOTE` to a named rclone path such as `r2:bucket/images`. Both sinks use immutable names `<folder>/<first 12 SHA-256 hex>-<file>` and never delete images; repo publication uses `public/images/` and relative `images/` references, while R2 publication uses absolute URLs. When installing the publisher outside this checkout, set `BLOG_LOG_CHECKOUT` to the checkout containing its Node dependencies. HTTPS cover URLs remain unchanged. Standalone Markdown image alt text appears as a caption.
 
 ## Publisher
 
 Threat model: Exactly one publisher instance runs, under its lock. The R2 bucket prefix is written only by this publisher. Operator-set configuration (environment values, rclone config, site build settings) is trusted and validated only for obvious mistakes. Vault content is owner-written and may be malformed or half-saved; never trust it for paths.
 
-Post body images must use inline `![alt](images/<folder>/<file>)`, without a title. Each folder and filename is one safe segment; extensions: jpg, jpeg, png, webp, gif, avif. Reference images, image definitions, footnote images and image-related HTML are rejected. Cover uses the same path form or an HTTPS URL. `publish` must be a YAML boolean.
+Post body images must use inline `![alt](images/<folder>/<file>)`, without a title. Destination must be literal, with no angle brackets. Folder and file segments contain only Unicode letters, digits, dot, underscore, or hyphen; spaces and parentheses are excluded to keep parsing and URL handling unambiguous. Extensions: jpg, jpeg, png, webp, gif, avif. Reference images, image definitions, footnote images, wiki embeds in text, and raw HTML other than single comments are rejected. Cover uses the same path form or an HTTPS URL. `publish` must be a YAML boolean.
 
 ### Go-live runbook
 
@@ -45,3 +45,15 @@ Merging this branch removes the category route required by the installed publish
 - `npm run dev`: run Astro locally. For background operation use `astro dev --background` and `astro dev stop`, `status`, or `logs`.
 
 The GitHub Actions workflow deploys the `main` branch. Publisher tooling and its tests are maintained separately.
+
+Publisher decisions use the same source snapshot for both languages:
+
+| Source state | Published result |
+| --- | --- |
+| Korean parses and `publish: false`, even with other errors; or Korean absent | Withdraw Korean and English |
+| Korean unparseable, `publish: true` with validation or image error, or `publish` neither boolean | Preserve both |
+| Korean valid and `publish: true` | Publish or update Korean, subject to English errors |
+| English parses and `publish: false`, even with other errors; or English absent | Withdraw English; Korean follows its own state |
+| English unparseable, `publish: true` with validation or image error, or `publish` neither boolean | Preserve both unless Korean explicitly withdraws |
+
+Tags are NFC-normalized, stripped, emptied tags dropped, and duplicates removed in first-seen order. Identical tags across posts are shared.
