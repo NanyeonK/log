@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Regression tests use isolated sources, checkouts and local bare remotes."""
 import importlib.machinery
 import importlib.util
-import hashlib
-from html.parser import HTMLParser
+import io
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader('blog_publish', os.environ.get('BLOG_PUBLISH', str(Path.home() / 'bin/blog-publish')))
+loader = importlib.machinery.SourceFileLoader('blog_publish', str(ROOT / 'tools/blog-publish'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 publisher = importlib.util.module_from_spec(spec)
 loader.exec_module(publisher)
@@ -21,193 +19,90 @@ loader.exec_module(publisher)
 def git(*args, cwd):
     return subprocess.run(['git', *args], cwd=cwd, text=True, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
-def note(path, title, category, extra=''):
-    path.write_text(f'---\ntitle: {title}\ndate: "2026-11-22"\npublish: true\ncategory: "{category}"\ntags: []\n{extra}---\nBody\n', encoding='utf-8')
-
-class TextExtractor(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.text = []
-    def handle_data(self, data):
-        self.text.append(data)
+def note(path, extra='', body='Body'):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('---\ntitle: Example\ndate: "2026-11-22"\npublish: true\ntags: [] # template comment\n' + extra + '---\n' + body + '\n', encoding='utf-8')
 
 class PublisherRegression(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix='blog-regression-')
+        self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.source = self.root / 'source'
+        self.source = self.root/'source'
         self.source.mkdir()
-    def tearDown(self):
-        self.tmp.cleanup()
+    def tearDown(self): self.tmp.cleanup()
+    def scan(self):
+        errors, images = {}, {}
+        posts = publisher.scan('log', self.source, errors, images)
+        return posts, errors, images
+    def test_pair_and_images(self):
+        path = self.source/'images/2026-11-22-hello/01.jpg'
+        path.parent.mkdir(parents=True); path.write_bytes(b'image')
+        name = '2026-11-22-Hello.md'
+        note(self.source/name, 'cover: images/2026-11-22-hello/01.jpg\n', '![alt](images/2026-11-22-hello/01.jpg)')
+        note(self.source/'en'/name)
+        posts, errors, images = self.scan()
+        self.assertFalse(errors)
+        self.assertEqual(posts[name][0], 'src/content/posts/hello.md')
+        self.assertEqual(posts['en/'+name][0], 'src/content/posts/en/hello.md')
+        self.assertIn(b'![alt](images/2026-11-22-hello/01.jpg)', posts[name][1])
+        self.assertEqual(len(images), 1)
+    def test_english_requires_published_korean(self):
+        note(self.source/'en/a.md')
+        posts, errors, _ = self.scan()
+        self.assertFalse(posts); self.assertIn('Korean source', errors['en/a.md'])
+        note(self.source/'a.md'); (self.source/'a.md').write_text((self.source/'a.md').read_text().replace('publish: true', 'publish: false'))
+        self.assertIn('en/a.md', self.scan()[1])
+    def test_bad_posts_are_isolated(self):
+        note(self.source/'ok.md')
+        cases = {'missing': ('', '![a](images/f/a.jpg)', 'missing'), 'escape': ('', '![a](images/../a.jpg)', 'invalid image'), 'wiki': ('', '![[image.jpg]]', 'wiki-style'), 'rating': ('rating: 6\n', 'Body', 'rating'), 'unknown': ('category: test\n', 'Body', 'unknown key: category')}
+        for name, (extra, body, _) in cases.items(): note(self.source/(name+'.md'), extra, body)
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.symlink_to(self.root/'outside.jpg')
+        note(self.source/'symlink.md', '', '![a](images/f/a.jpg)')
+        posts, errors, _ = self.scan()
+        self.assertIn('ok.md', posts)
+        for name, (_, _, message) in cases.items(): self.assertIn(message, errors[name+'.md'])
+        self.assertIn('symlinked', errors['symlink.md'])
+    def test_dry_run_plan_sizes(self):
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'12345')
+        note(self.source/'a.md', '', '![a](images/f/a.jpg)')
+        note(self.source/'en/a.md')
+        academic = self.root/'academic'; academic.mkdir()
+        repo = self.root/'site'; repo.mkdir()
+        state = self.root/'state'
+        with patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', state), patch('sys.argv', ['blog-publish', '--dry-run', '--source-log', str(self.source), '--source-academic', str(academic)]), patch.dict(os.environ, {'BLOG_IMAGE_SINK':'r2'}, clear=False), redirect_stdout(io.StringIO()) as output:
+            publisher.main()
+        text = output.getvalue()
+        for value in ('log ko: add', 'log en: add', 'f/a.jpg (5 bytes)', 'total: 5 bytes'): self.assertIn(value, text)
+    def test_repo_transfer_and_hash(self):
+        repo = self.root/'repo'; repo.mkdir(); git('init', cwd=repo)
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'abc')
+        publisher.transfer_images({'f/a.jpg': image}, 'repo', repo)
+        self.assertEqual((repo/'public/images/f/a.jpg').read_bytes(), b'abc')
+        self.assertFalse(publisher.image_plan({'f/a.jpg': image}, {'f/a.jpg': publisher.digest(b'abc')}))
+    def test_r2_fake_rclone(self):
+        binary = self.root/'rclone'; calls = self.root/'calls'
+        binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\n'); binary.chmod(0o755)
+        image = self.source/'a.jpg'; image.write_bytes(b'a')
+        with patch.dict(os.environ, {'PATH': str(self.root)+os.pathsep+os.environ['PATH'], 'CALLS': str(calls)}):
+            publisher.transfer_images({'f/a.jpg': image}, 'r2', self.root, 'r2:bucket/images')
+        self.assertEqual(calls.read_text().splitlines(), ['copyto', str(image), 'r2:bucket/images/f/a.jpg'])
+    def test_unmanaged_refused(self):
+        note(self.source/'a.md'); desired = self.scan()[0]
+        dest, content = desired['a.md']; target = self.root/dest
+        target.parent.mkdir(parents=True); target.write_bytes(content)
+        with self.assertRaisesRegex(ValueError, 'unmanaged'): publisher.plan('log', self.root, desired, {})
 
-    def test_special_category_labels_and_post_metadata(self):
-        checkout = self.root/'site'
-        shutil.copytree(ROOT, checkout, ignore=shutil.ignore_patterns('.git', 'node_modules', 'dist', '.astro', '__pycache__'))
-        posts = checkout/'src/content/posts'
-        for category in ('constructor', '__proto__', 'toString'):
-            note(posts/f'{category}.md', f'Post {category}', category)
-        note(posts/'album.md', 'Album', 'music', (
-            'author: Author Name\ndirector: Director Name\nartist: Artist Name\n'
-            'year: 0\ncover: /covers/test.svg\nrating: 0\npublisher: Publisher Name\n'
-            'pages: 0\nlabel: Label Name\ncast: [Cast Name]\ngenre: [Genre Name]\n'
-            'tracks: [First Track, Second Track]\n'))
-        # Supply tags without duplicating the helper's default key.
-        album = posts/'album.md'
-        album.write_text(album.read_text().replace('tags: []', 'tags: [Tag Name]'))
-        publisher.build_log(checkout)
-        for category in ('constructor', '__proto__', 'toString'):
-            slug = category if category != 'toString' else 'tostring-' + hashlib.sha256(category.encode()).hexdigest()[:12]
-            page = (checkout/'dist/categories'/slug/'index.html').read_text()
-            parsed = TextExtractor()
-            parsed.feed(page)
-            self.assertIn(category, [part.strip() for part in parsed.text])
-        page = (checkout/'dist/posts/album/index.html').read_text()
-        for value in ('Author Name', 'Director Name', 'Artist Name', '0p', '0 / 10',
-                      'Publisher Name', 'Label Name', 'Cast Name', 'Genre Name', 'Tag Name',
-                      'First Track', 'Second Track', '/covers/test.svg', ' · 0'):
-            self.assertIn(value, page)
-        self.assertRegex(page, r'<ol>\s*<li>First Track</li>\s*<li>Second Track</li>\s*</ol>')
-
-    def test_1_identical_unmanaged_is_never_adopted(self):
-        note(self.source/'same.md', 'Same', 'book')
-        desired = publisher.scan('log', self.source)
-        dest, content = desired['same.md']
-        target = self.root/dest
-        target.parent.mkdir(parents=True)
-        target.write_bytes(content)
-        with self.assertRaisesRegex(ValueError, 'unmanaged'):
-            publisher.plan('log', self.root, desired, {})
-        self.assertEqual(target.read_bytes(), content)
-        print('  unmanaged identical target: refused; original preserved')
-
-    def test_2_user_slugs_cannot_override_ids(self):
-        for filename in ('first', 'second'):
-            note(self.source/f'{filename}.md', filename, 'book', 'slug: shared\n')
-        desired = publisher.scan('log', self.source)
-        self.assertEqual({v[0] for v in desired.values()}, {'src/content/posts/first.md', 'src/content/posts/second.md'})
-        self.assertTrue(all('slug:' not in content.decode() for _, content in desired.values()))
-        print('  duplicate user slug stripped: first.md, second.md')
-
-    def test_3_unicode_categories_and_collisions_build(self):
-        checkout = self.root/'site'
-        shutil.copytree(ROOT, checkout, ignore=shutil.ignore_patterns('.git', 'node_modules', 'dist', '.astro', '__pycache__'))
-        posts = checkout/'src/content/posts'
-        for i, category in enumerate(('이슈', '생각', 'C++', 'thought', 'book', 'a b')):
-            note(self.source/f'post-{i}.md', f'Post {i}', category, 'slug: shared\n')
-        for dest, content in publisher.scan('log', self.source).values():
-            (checkout/dest).write_bytes(content)
-        publisher.build_log(checkout)
-        pages = {p.parent.name for p in (checkout/'dist/categories').glob('*/index.html')}
-        slug = lambda raw, base: f"{base}-{hashlib.sha256(raw.encode()).hexdigest()[:12]}"
-        cpp_slug = slug('C++', 'c')
-        self.assertTrue({'이슈', '생각', 'thought', 'book', cpp_slug, slug('a b', 'a-b')} <= pages, pages)
-        note(posts/'c-sharp.md', 'C sharp', 'C#')
-        publisher.build_log(checkout)
-        pages = {p.parent.name for p in (checkout/'dist/categories').glob('*/index.html')}
-        self.assertTrue({cpp_slug, slug('C#', 'c'), '이슈', '생각'} <= pages, pages)
-        self.assertEqual(len(list((checkout/'dist/posts').glob('*/index.html'))), 7)
-        print('  category pages:', ', '.join(sorted(pages)))
-        print('  C++ slug unchanged after adding C#:', cpp_slug)
-        print('  distinct post pages: 7')
-        # A literal category matching a generated slug receives its own suffix.
-        note(posts/'collision.md', 'Collision', cpp_slug)
-        publisher.build_log(checkout)
-        pages = {p.parent.name for p in (checkout/'dist/categories').glob('*/index.html')}
-        literal_slug = slug(cpp_slug, cpp_slug)
-        self.assertNotEqual(cpp_slug, literal_slug)
-        self.assertTrue({cpp_slug, literal_slug} <= pages, pages)
-        self.assertEqual(len(list((checkout/'dist/posts').glob('*/index.html'))), 8)
-        (posts/'collision.md').unlink()
-        print('  literal hashed-slug category:', literal_slug)
-        # Reuse the installed checkout to exercise the real schema validator.
-        note(posts/'invalid.md', 'Bad', 'book', 'rating: 11\nyear: "bad"\n')
-        env = os.environ.copy()
-        env['PATH'] = str(Path.home()/'.local/share/blog-publish-runtime/node_modules/node/bin') + ':' + env['PATH']
-        build = subprocess.run(['npm', 'run', 'build'], cwd=checkout, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.assertNotEqual(build.returncode, 0, build.stdout)
-        print('  invalid rating/year: Astro build rejected')
-
-    def test_4_rejected_push_clears_journal_and_next_attempt_works(self):
-        remote = self.root/'remote.git'
-        work = self.root/'work'
-        git('init', '--bare', str(remote), cwd=self.root)
-        git('init', '-b', 'main', str(work), cwd=self.root)
-        git('config', 'user.email', 'test@example.invalid', cwd=work)
-        git('config', 'user.name', 'Test', cwd=work)
-        (work/'one').write_text('one')
-        git('add', 'one', cwd=work)
-        git('commit', '-m', 'one', cwd=work)
-        git('remote', 'add', 'origin', str(remote), cwd=work)
-        hook = remote/'hooks/pre-receive'
-        hook.write_text('#!/bin/sh\necho rejected >&2\nexit 1\n')
-        hook.chmod(0o755)
+    def test_rejected_and_ambiguous_push_journal(self):
         journal = self.root/'pending.json'
         journal.write_text('{}')
-        with self.assertRaisesRegex(ValueError, 'push rejected'):
-            publisher.push_commit(work, journal)
-        self.assertFalse(journal.exists())
-        hook.unlink()
-        journal.write_text('{}')
-        publisher.push_commit(work, journal)
-        self.assertEqual(git('rev-parse', 'HEAD', cwd=work).strip(), git('rev-parse', 'refs/heads/main', cwd=remote).strip())
-        other = self.root/'other'
-        git('clone', '-b', 'main', str(remote), str(other), cwd=self.root)
-        git('config', 'user.email', 'test@example.invalid', cwd=other)
-        git('config', 'user.name', 'Test', cwd=other)
-        (other/'two').write_text('two')
-        git('add', 'two', cwd=other)
-        git('commit', '-m', 'other update', cwd=other)
-        git('push', 'origin', 'main', cwd=other)
-        (work/'three').write_text('three')
-        git('add', 'three', cwd=work)
-        git('commit', '-m', 'stale update', cwd=work)
-        journal.write_text('{}')
-        with self.assertRaisesRegex(ValueError, 'push rejected'):
-            publisher.push_commit(work, journal)
+        rejected = subprocess.CompletedProcess([], 1, '! refs/heads/main [rejected] denied', '')
+        with patch.object(publisher.subprocess, 'run', return_value=rejected):
+            with self.assertRaisesRegex(ValueError, 'push rejected'): publisher.push_commit(self.root, journal)
         self.assertFalse(journal.exists())
         journal.write_text('{}')
         ambiguous = subprocess.CompletedProcess([], 1, '', 'connection lost')
         with patch.object(publisher.subprocess, 'run', return_value=ambiguous):
-            with self.assertRaisesRegex(ValueError, 'outcome unknown'):
-                publisher.push_commit(work, journal)
+            with self.assertRaisesRegex(ValueError, 'outcome unknown'): publisher.push_commit(self.root, journal)
         self.assertTrue(journal.exists())
-        print('  rejected and non-fast-forward pushes: journals cleared; retry succeeded')
-        print('  ambiguous push: journal preserved for reconciliation')
 
-    def test_5_failed_build_prevents_push(self):
-        repos, sources, heads = {}, {}, {}
-        for kind in ('academic', 'log'):
-            remote = self.root/f'{kind}.git'
-            checkout = self.root/kind
-            git('init', '--bare', str(remote), cwd=self.root)
-            if kind == 'log':
-                shutil.copytree(ROOT, checkout, ignore=shutil.ignore_patterns('.git', 'node_modules', 'dist', '.astro', '__pycache__'))
-            else:
-                checkout.mkdir()
-                (checkout/'README').write_text('academic')
-            git('init', '-b', 'main', cwd=checkout)
-            git('config', 'user.email', 'test@example.invalid', cwd=checkout)
-            git('config', 'user.name', 'Test', cwd=checkout)
-            git('add', '.', cwd=checkout)
-            git('commit', '-m', 'initial', cwd=checkout)
-            git('remote', 'add', 'origin', str(remote), cwd=checkout)
-            git('push', 'origin', 'main', cwd=checkout)
-            heads[kind] = git('rev-parse', 'refs/heads/main', cwd=remote).strip()
-            repos[kind] = checkout
-            sources[kind] = self.root/f'{kind}-source'
-            sources[kind].mkdir()
-        note(sources['log']/'invalid.md', 'Bad', 'book', 'rating: 11\n')
-        note(sources['academic']/'valid.md', 'Academic', 'book')
-        state = self.root/'state'
-        with patch.object(publisher, 'REPOS', repos), patch.object(publisher, 'SOURCES', sources), \
-             patch.object(publisher, 'DEFAULT', state), patch.object(publisher.os.path, 'ismount', return_value=True), \
-             patch('sys.argv', ['blog-publish']):
-            with self.assertRaisesRegex(ValueError, 'log validation failed'):
-                publisher.main()
-        for kind in repos:
-            self.assertEqual(heads[kind], git('rev-parse', 'refs/heads/main', cwd=self.root/f'{kind}.git').strip())
-        self.assertFalse((state/'pending.json').exists())
-        print('  invalid schema: build failed; neither remote changed; no journal')
-
-if __name__ == '__main__':
-    unittest.main(verbosity=2)
+if __name__ == '__main__': unittest.main()

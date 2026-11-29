@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Publish explicitly flagged vault posts; --dry-run is read-only.
+
+Uses js-yaml from the log repository's existing npm dependencies. Real runs operate
+on fresh temporary clones of main, and never commit an existing working tree.
+"""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+
+HOME = Path.home()
+REPOS = {'academic': HOME/'project/nanyeonk.github.io', 'log': HOME/'project/log'}
+DEFAULT = HOME/'logs/blog-publish'
+SOURCES = {k: Path('/mnt/nas_research/second_brain/life/writing/blog')/k for k in REPOS}
+JSYAML = Path(__file__).resolve().parent.parent/'node_modules/js-yaml'
+MARKDOWN = Path(__file__).resolve().parent.parent/'node_modules/mdast-util-from-markdown/index.js'
+
+def cmd(*args, cwd=None, input=None, check=True):
+    return subprocess.run(args, cwd=cwd, input=input, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check).stdout
+
+def parse(text):
+    match = re.match(r'\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)', text, re.S)
+    if not match:
+        return {}, text
+    script = "const y=require(process.argv[1]);let s='';process.stdin.on('data',x=>s+=x);process.stdin.on('end',()=>{try{console.log(JSON.stringify(y.load(s)));}catch(e){console.error(e.message);process.exit(1)}})"
+    result = cmd('node', '-e', script, str(JSYAML), input=match.group(1))
+    data = json.loads(result)
+    if not isinstance(data, dict):
+        raise ValueError('front matter must be a mapping')
+    return data, text[match.end():]
+
+def slugify(value):
+    value = unicodedata.normalize('NFKC', value).lower()
+    return re.sub(r'-+', '-', ''.join(c if c.isalnum() else '-' for c in value)).strip('-')
+
+def convert(path, kind):
+    data, body = parse(path.read_text(encoding='utf-8'))
+    if kind == 'log' and type(data.get('publish')) is not bool:
+        raise ValueError('publish must be a boolean')
+    if data.get('publish') is not True:
+        return None
+    title = data.get('title')
+    date = data.get('date')
+    tags = data.get('tags', [])
+    if not isinstance(title, str) or not title.strip() or not isinstance(date, str) or not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        raise ValueError(f'{path.name}: title, date and tags are invalid')
+    date = date[:10]
+    datetime.date.fromisoformat(date)
+    rawslug = re.sub(r'^\d{4}-\d{2}-\d{2}-', '', path.stem)
+    slug = slugify(rawslug) or slugify(title)
+    if not slug: raise ValueError(f'{path.name}: no usable slug')
+    if kind == 'academic':
+        out = {'title': title, 'date': date, 'draft': False, 'tags': tags}
+        dest = f'content/blog/{slug}/index.md'
+    else:
+        allowed = {'title', 'date', 'tags', 'publish', 'summary', 'cover', 'work', 'author', 'director', 'artist', 'place', 'location', 'visited', 'tool', 'platform', 'year', 'rating', 'tracks'}
+        unknown = data.keys() - allowed
+        if unknown: raise ValueError(f"unknown key: {sorted(unknown)[0]}")
+        if 'tags' not in data: raise ValueError('tags required')
+        for key in allowed - {'title', 'date', 'tags', 'publish', 'year', 'rating', 'tracks'}:
+            if key in data and not isinstance(data[key], str): raise ValueError(f'{key} must be a string')
+        if 'year' in data and (type(data['year']) is not int): raise ValueError('year must be an integer')
+        if 'rating' in data and (type(data['rating']) not in (int, float) or not 1 <= data['rating'] <= 5): raise ValueError('rating must be a number from 1 to 5')
+        if 'tracks' in data and (not isinstance(data['tracks'], list) or not all(isinstance(t, str) for t in data['tracks'])): raise ValueError('tracks must be a list of strings')
+        if re.search(r'!\[\[', body): raise ValueError('wiki-style image embed is not supported')
+        out = data.copy()
+        out.update(title=title, date=date, tags=tags, publish=True)
+        dest = f'src/content/posts/{"en/" if path.parent.name == "en" else ""}{slug}.md'
+    # JSON scalar/array syntax is valid YAML, including Unicode and quotes.
+    front = '\n'.join(f'{k}: {json.dumps(v, ensure_ascii=False)}' for k, v in out.items())
+    if kind == 'academic':
+        body = re.sub(r'!?\[\[([^\]]+)\]\]', lambda m: m.group(1).split('|')[-1], body)
+    return dest, ('---\n' + front + '\n---\n' + body).encode('utf-8')
+
+def digest(data): return hashlib.sha256(data).hexdigest()
+
+def load_state():
+    p = DEFAULT/'state.json'
+    if not p.exists(): return {'version': 1, 'academic': {}, 'log': {}}
+    state = json.loads(p.read_text())
+    if state.get('version') != 1 or not all(isinstance(state.get(k), dict) for k in REPOS): raise ValueError('invalid state')
+    return state
+
+def save_json(path, value):
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    with tmp.open('w') as f:
+        json.dump(value, f, ensure_ascii=False, indent=2)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+def image_refs(path, source):
+    data, body = parse(path.read_text(encoding='utf-8'))
+    script = """const {fromMarkdown}=await import(process.argv[1]); let s=''; for await (const c of process.stdin) s+=c; const tree=fromMarkdown(s), defs={}, refs=[]; function walk(n){if(n.type==='definition') defs[n.identifier.toLowerCase()]=n.url; if(n.children)n.children.forEach(walk)} walk(tree); function collect(n){if(n.type==='image')refs.push(n.url); if(n.type==='imageReference')refs.push(defs[n.identifier.toLowerCase()] || ''); if(n.children)n.children.forEach(collect)} collect(tree); console.log(JSON.stringify(refs));"""
+    refs = json.loads(cmd('node', '--input-type=module', '-e', script, MARKDOWN.as_uri(), input=body))
+    cover = data.get('cover')
+    if cover and not re.match(r'^https?://', cover): refs.append(cover)
+    found = {}
+    root = source/'images'
+    for ref in refs:
+        if not re.fullmatch(r'images/[^/\\]+/[^/\\]+\.(?:jpe?g|png|webp|gif|avif)', ref, re.I) or any(x in ('.', '..') for x in ref.split('/')):
+            raise ValueError(f'invalid image reference: {ref}')
+        image = source/ref
+        if any(p.is_symlink() for p in (root, image.parent, image)) or not image.is_file() or not image.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f'missing, symlinked or unsafe image: {ref}')
+        found[ref[7:]] = image
+    return found
+
+def scan(kind, source, errors=None, images=None):
+    if not source.is_dir(): raise ValueError(f'source unavailable: {source}')
+    output = {}
+    paths = sorted(source.glob('*.md'))
+    if kind == 'log': paths += sorted((source/'en').glob('*.md'))
+    for path in paths:
+        if path.name.startswith('_'): continue
+        key = path.relative_to(source).as_posix()
+        try:
+            if path.is_symlink(): raise ValueError('symlinked source files are not allowed')
+            result = convert(path, kind)
+            if result:
+                if kind == 'log' and path.parent == source/'en':
+                    korean = source/path.name
+                    if korean.is_symlink() or not korean.is_file() or parse(korean.read_text(encoding='utf-8'))[0].get('publish') is not True:
+                        raise ValueError('Korean source missing or not published')
+                    if path.name not in output: raise ValueError('Korean source has errors')
+                refs = image_refs(path, source) if kind == 'log' else {}
+                dest, content = result
+                if kind == 'log' and path.parent == source/'en':
+                    dest = output[path.name][0].replace('src/content/posts/', 'src/content/posts/en/', 1)
+                if dest in (v[0] for v in output.values()): raise ValueError(f'published slug collision: {dest}')
+                output[key] = (dest, content)
+                if images is not None: images.update(refs)
+        except Exception as exc:
+            if errors is None or kind != 'log': raise
+            errors[key] = str(exc)
+    return output
+
+def image_plan(images, old):
+    return {name: path for name, path in images.items() if old.get(name) != digest(path.read_bytes())}
+
+def repo_image_plan(images, old, repo):
+    transfers = image_plan(images, old)
+    for name, source in images.items():
+        dest = repo/'public/images'/name
+        if any(p.is_symlink() for p in (repo/'public', repo/'public/images', dest.parent, dest)):
+            raise ValueError(f'symlink image destination: {name}')
+        if dest.exists() and (name not in old or digest(dest.read_bytes()) != old[name]):
+            raise ValueError(f'refusing to overwrite unmanaged or externally modified image: {name}')
+        if not dest.exists(): transfers[name] = source
+    return transfers
+
+def transfer_images(images, sink, repo, remote=None):
+    for name, src in sorted(images.items()):
+        if sink == 'repo':
+            dest = repo/'public/images'/name
+            if any(p.is_symlink() for p in (repo/'public', repo/'public/images', dest.parent, dest)):
+                raise ValueError(f'symlink image destination: {name}')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+            cmd('git', 'add', '--', str(dest.relative_to(repo)), cwd=repo)
+        else:
+            subprocess.run(['rclone', 'copyto', str(src), remote.rstrip('/') + '/' + name], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def current(repo, dest):
+    p = repo/dest
+    if p.is_symlink(): raise ValueError(f'symlink destination: {dest}')
+    return p.read_bytes() if p.is_file() else None
+
+def plan(kind, repo, desired, old):
+    # State paths are confined to the publisher's content subtree.
+    prefix = 'content/blog/' if kind == 'academic' else 'src/content/posts/'
+    for src, item in old.items():
+        dest = item['path']
+        if not dest.startswith(prefix) or '..' in Path(dest).parts: raise ValueError('invalid state destination')
+    old_by_path = {item['path']: item['hash'] for item in old.values()}
+    desired_by_path = {dest: data for dest, data in desired.values()}
+    changes = []
+    for dest, data in desired_by_path.items():
+        existing = current(repo, dest)
+        if existing is not None and (dest not in old_by_path or digest(existing) != old_by_path[dest]):
+            raise ValueError(f'refusing to overwrite unmanaged or externally modified file: {dest}')
+        if existing != data: changes.append(('write', dest, data))
+    for dest, expected in old_by_path.items():
+        if dest not in desired_by_path:
+            existing = current(repo, dest)
+            if existing is not None:
+                if digest(existing) != expected: raise ValueError(f'refusing to remove externally modified file: {dest}')
+                changes.append(('remove', dest, None))
+    return changes
+
+def build_log(repo):
+    # A fresh checkout needs the dependencies specified by its own lockfile.
+    env = os.environ.copy()
+    node_bin = HOME/'.local/share/fnm/node-versions/v22.22.3/installation/bin'
+    if not node_bin.is_dir(): node_bin = HOME/'.local/share/blog-publish-runtime/node_modules/node/bin'
+    env['PATH'] = str(node_bin) + os.pathsep + env.get('PATH', '')
+    for command in (('npm', 'ci', '--no-audit', '--no-fund'), ('npm', 'run', 'build')):
+        result = subprocess.run(command, cwd=repo, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode or (command[-1] == 'build' and re.search(r'Duplicate id ["\']', result.stdout, re.I)):
+            raise ValueError(f"log validation failed ({' '.join(command)}):\n{result.stdout}")
+    print('log: Astro build passed (schema validated)', flush=True)
+
+def push_commit(repo, journal):
+    try:
+        result = subprocess.run(['git', 'push', '--porcelain', 'origin', 'HEAD:main'], cwd=repo,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        # The process could not start, so no push was sent.
+        journal.unlink()
+        raise
+    if result.returncode:
+        output = result.stdout + result.stderr
+        if re.search(r'^!\s+\S+\s+\[(?:remote rejected|rejected)\]', output, re.M):
+            journal.unlink()
+            raise ValueError(f'push rejected; local commit discarded and next run will replan:\n{output}')
+        raise ValueError(f'push outcome unknown; pending push needs manual reconciliation:\n{output}')
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--source-academic', type=Path, default=SOURCES['academic'])
+    ap.add_argument('--source-log', type=Path, default=SOURCES['log'])
+    args = ap.parse_args()
+    sources = {'academic': args.source_academic, 'log': args.source_log}
+    if not args.dry_run and sources != SOURCES: raise ValueError('source overrides are permitted only with --dry-run')
+    if not args.dry_run and not os.path.ismount('/mnt/nas_research'): raise ValueError('NAS is not mounted; refusing removals')
+    if not JSYAML.is_dir(): raise ValueError('log npm dependencies are missing; run npm ci in ~/project/log')
+    sink = os.environ.get('BLOG_IMAGE_SINK', 'r2')
+    remote = os.environ.get('BLOG_IMAGE_REMOTE', '')
+    if sink not in ('repo', 'r2'): raise ValueError('BLOG_IMAGE_SINK must be repo or r2')
+    if not args.dry_run and sink == 'r2' and (not remote or not shutil.which('rclone')):
+        raise ValueError('r2 requires BLOG_IMAGE_REMOTE and rclone on PATH')
+    image_key = sink if sink == 'repo' else 'r2:' + remote
+    if args.dry_run:
+        state = load_state()
+        errors, images = {}, {}
+        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images)}
+        for key, error in errors.items(): print(f'[error] {key}: {error}')
+        for key in errors:
+            if key in state['log']:
+                item = state['log'][key]
+                data = current(REPOS['log'], item['path'])
+                if data is not None: desired['log'][key] = (item['path'], data)
+        old_images = state.get('images', {}).get(image_key, {})
+        transfers = repo_image_plan(images, old_images, REPOS['log']) if sink == 'repo' else image_plan(images, old_images)
+        for name, path in sorted(transfers.items()): print(f'[dry-run] image {sink}: {name} ({path.stat().st_size} bytes)')
+        print(f'[dry-run] image total: {sum(p.stat().st_size for p in transfers.values())} bytes')
+        for name in sorted(set(state.get('images', {}).get(image_key, {})) - set(images)):
+            print(f'[notice] image no longer referenced: {name}')
+        for kind, repo in REPOS.items():
+            changes = plan(kind, repo, desired[kind], state[kind])
+            for op, dest, _ in changes: print(f'[dry-run] {kind} {"en" if "/en/" in dest else "ko"}: {"remove" if op == "remove" else ("update" if current(repo, dest) is not None else "add")} {dest}')
+            if not changes: print(f'[dry-run] {kind}: no changes')
+        return
+    DEFAULT.mkdir(parents=True, exist_ok=True)
+    with (DEFAULT/'lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = load_state()
+        errors, images = {}, {}
+        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images)}
+        for key, error in errors.items(): print(f'[error] {key}: {error}', file=sys.stderr)
+        # Main must contain the reviewed posts collection before either site is pushed.
+        with tempfile.TemporaryDirectory(prefix='blog-publish-') as temp:
+            clones = {}
+            for kind, repo in REPOS.items():
+                url = cmd('git', 'remote', 'get-url', 'origin', cwd=repo).strip()
+                dest = Path(temp)/kind
+                cmd('git', 'clone', '--quiet', '--branch', 'main', '--single-branch', url, str(dest))
+                clones[kind] = dest
+            journal = DEFAULT/'pending.json'
+            if journal.exists():
+                pending = json.loads(journal.read_text())
+                target = pending['kind']
+                if target not in clones: raise ValueError('invalid pending transaction')
+                check = subprocess.run(['git', 'merge-base', '--is-ancestor', pending['commit'], 'HEAD'], cwd=clones[target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if check.returncode != 0: raise ValueError('pending push needs manual reconciliation; see pending.json')
+                state[target] = pending['state']
+                if 'images' in pending: state['images'] = pending['images']
+                save_json(DEFAULT/'state.json', state)
+                journal.unlink()
+            config = (clones['log']/'src/content.config.ts').read_text()
+            if 'collections = { posts }' not in config:
+                raise ValueError('log main lacks the reviewed posts collection; live publishing is disabled')
+            for key in errors:
+                if key in state['log']:
+                    item = state['log'][key]
+                    data = current(clones['log'], item['path'])
+                    if data is not None: desired['log'][key] = (item['path'], data)
+            image_states = state.get('images', {}).copy()
+            old_images = image_states.get(image_key, {})
+            transfers = repo_image_plan(images, old_images, clones['log']) if sink == 'repo' else image_plan(images, old_images)
+            for name in sorted(set(old_images) - set(images)): print(f'[notice] image no longer referenced: {name}')
+            # Preserve hashes for unreferenced images, including those belonging to failed posts.
+            next_images = old_images.copy()
+            next_images.update({name: digest(path.read_bytes()) for name, path in images.items()})
+            image_states[image_key] = next_images
+            # Validate both sites before modifying either one.
+            plans = {k: plan(k, clones[k], desired[k], state[k]) for k in REPOS}
+            for kind, repo in clones.items():
+                changes = plans[kind]
+                for op, dest, data in changes:
+                    path = repo/dest
+                    if op == 'write':
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                    else: path.unlink()
+                    cmd('git', 'add', '--', dest, cwd=repo)
+            transfer_images(transfers, sink, clones['log'], remote)
+            if sink == 'repo':
+                plans['log'].extend(('image', 'public/images/' + name, None) for name in transfers)
+            # Validate the complete planned log checkout before pushing either site.
+            if any(plans.values()):
+                build_log(clones['log'])
+            for kind, repo in clones.items():
+                changes = plans[kind]
+                next_state = {src: {'path': dest, 'hash': digest(content)} for src, (dest, content) in desired[kind].items()}
+                if changes:
+                    cmd('git', 'commit', '-m', f'Publish {kind} blog updates', cwd=repo)
+                    commit = cmd('git', 'rev-parse', 'HEAD', cwd=repo).strip()
+                    save_json(journal, {'kind': kind, 'commit': commit, 'state': next_state, **({'images': image_states} if kind == 'log' else {})})
+                    push_commit(repo, journal)
+                    print(f'{kind}: pushed {len(changes)} changes', flush=True)
+                else: print(f'{kind}: no changes', flush=True)
+                state[kind] = next_state
+                if kind == 'log': state['images'] = image_states
+                save_json(DEFAULT/'state.json', state)
+                if changes: journal.unlink()
+
+if __name__ == '__main__':
+    try: main()
+    except Exception as exc:
+        print(f'blog-publish: {exc}', file=sys.stderr)
+        sys.exit(1)
