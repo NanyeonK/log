@@ -26,7 +26,7 @@ Use `images/YYYY-MM-DD-slug/NN.jpg` for cover and Markdown body images. Put loca
 
 Threat model: Exactly one publisher instance runs, under its lock. The R2 bucket prefix is written only by this publisher. Operator-set configuration (environment values, rclone config, site build settings) is trusted and validated only for obvious mistakes. Vault content is owner-written and may be malformed or half-saved; never trust it for paths.
 
-Post body images must use inline `![alt](images/<folder>/<file>)`, without a title. Destination must be literal, with no angle brackets. Folder and file segments contain only Unicode letters, digits, dot, underscore, or hyphen; spaces and parentheses are excluded to keep parsing and URL handling unambiguous. Extensions: jpg, jpeg, png, webp, gif, avif. Reference images, image definitions, footnote images, wiki embeds in text, and raw HTML other than single comments are rejected. Cover uses the same path form or an HTTPS URL. `publish` must be a YAML boolean.
+Post body images must use inline `![alt](images/<folder>/<file>)`, without a title. Destination must be literal, with no angle brackets. Folder and file segments contain only Unicode letters, digits, dot, underscore, or hyphen; spaces and parentheses are excluded to keep parsing and URL handling unambiguous. Extensions: jpg, jpeg, png, webp, gif, avif. Reference images, image definitions, footnote images, wiki embeds in text, and all raw HTML nodes, including comments, are rejected. Publisher trims leading and trailing body whitespace like Astro before validation, rewriting, and publication. Cover uses the same path form or an HTTPS URL. `publish` must be a YAML boolean.
 
 ### Go-live runbook
 

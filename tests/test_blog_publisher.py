@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,7 +72,7 @@ class PublisherRegression(unittest.TestCase):
         with patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', state), patch('sys.argv', ['blog-publish', '--dry-run', '--source-log', str(self.source), '--source-academic', str(academic)]), patch.dict(os.environ, {'BLOG_IMAGE_SINK':'r2', 'BLOG_IMAGE_PUBLIC_BASE':'https://images.example'}, clear=False), redirect_stdout(io.StringIO()) as output:
             publisher.main()
         text = output.getvalue()
-        for value in ('log ko: add', 'log en: add', 'f/5994471abb01-a.jpg (5 bytes)', 'total: up to 5 bytes (keys already present remotely are skipped)'): self.assertIn(value, text)
+        for value in ('log ko: add', 'log en: add', '5994471abb01-a.jpg (5 bytes)', 'total: up to 5 bytes (keys already present remotely are skipped)'): self.assertIn(value, text)
     def test_repo_transfer_and_hash(self):
         repo = self.root/'repo'; repo.mkdir(); git('init', cwd=repo)
         image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'abc')
@@ -243,6 +243,11 @@ class SecondReviewRegression(PublisherRegression):
             actual = publisher.scan('academic', self.source)
             self.assertEqual(actual, expected)
             self.assertEqual(publisher.plan('academic', self.root, actual, {}), old.plan('academic', self.root, expected, {}))
+            alias = self.root/'academic-alias'; alias.symlink_to(self.source, target_is_directory=True)
+            self.assertEqual(publisher.scan('academic', alias), old.scan('academic', alias))
+            with patch('os.scandir', side_effect=PermissionError('private?token=secret')):
+                self.assertEqual(publisher.scan('academic', self.source), old.scan('academic', self.source))
+                self.assertEqual(publisher.scan('academic', self.source), {})
 
     def test_normalized_tags_and_collisions(self):
         note(self.source/'a.md', '', 'Body')
@@ -260,7 +265,7 @@ class SecondReviewRegression(PublisherRegression):
         note(self.source/'a.md', '', '![x](https://user:password@example.test/a?token=secret)')
         error = self.scan()[1]['a.md']
         for secret in ('password', 'token', 'secret', 'user'): self.assertNotIn(secret, error)
-        self.assertNotIn('secret', publisher.safe_diagnostic('https://u:p@host/x?secret=1'))
+        self.assertEqual(publisher.safe_diagnostic(ValueError('x?token=secret')), 'validation error')
 
 class SnapshotRules(unittest.TestCase):
     def setUp(self):
@@ -313,8 +318,8 @@ class SnapshotRules(unittest.TestCase):
                                ('<svg>', 'raw HTML')]:
             note(self.source/'a.md', '', body)
             self.assertIn(expected, self.scan()[1]['a.md'])
-        note(self.source/'a.md', '', '<!-- <img> -->\n\n`<svg>`')
-        self.assertFalse(self.scan()[1])
+        note(self.source/'a.md', '', '<!-- comment -->')
+        self.assertIn('raw HTML', self.scan()[1]['a.md'])
     def test_literal_image_allowlist_and_wiki_text(self):
         image = self.source/'images/폴더/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'a')
         for body in ('![x](<images/폴더/a.jpg>)', '![x](images/폴더/a(b).jpg)', '![x](images/폴더/a%20b.jpg)'):
@@ -326,16 +331,57 @@ class SnapshotRules(unittest.TestCase):
         self.assertIn('wiki-style', self.scan()[1]['a.md'])
 
     def test_html_nodes_and_unknown_key_sanitization(self):
-        for body in ('<div>hello</div>', 'text <b>hello</b>', '<!-- one --><!-- two -->'):
+        for body in ('<div>hello</div>', 'text <b>hello</b>', '<!-- one --><!-- two -->', '<!-- a single comment -->', '<!--><img src="/sample.png"><!-- -->'):
             note(self.source/'a.md', '', body)
             self.assertIn('raw HTML', self.scan()[1]['a.md'])
-        note(self.source/'a.md', '', '<!-- a single comment -->')
-        self.assertFalse(self.scan()[1])
         note(self.source/'a.md', '"https://user:password@example.test/a?secret=token": x\n')
         error = self.scan()[1]['a.md']
         for forbidden in (':', '/', '?', '=', 'password@example'):
             self.assertNotIn(forbidden, error.removeprefix('unknown key: '))
         self.assertLessEqual(len(error.removeprefix('unknown key: ')), 40)
+
+    def test_first_line_trim_validation_and_rewrite(self):
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'a')
+        note(self.source/'a.md', '', '    ![x](images/f/a.jpg)   ')
+        posts, errors, images = self.scan(); self.assertFalse(errors)
+        self.assertEqual(images, {'f/a.jpg': b'a'})
+        publisher.prepare_images(posts, images)
+        self.assertTrue(posts['a.md'][1].endswith(b'![x](images/f/ca978112ca1b-a.jpg)'))
+        note(self.source/'a.md', '', '    ![x](/sample.png)')
+        self.assertIn('invalid image', self.scan()[1]['a.md'])
+        note(self.source/'a.md', '', '    <b>sample</b>')
+        self.assertIn('raw HTML', self.scan()[1]['a.md'])
+
+    def test_diagnostic_labels_and_exception_classes(self):
+        self.assertEqual(publisher.file_label('en/name?token=secret.md'), 'name')
+        self.assertEqual(publisher.file_label('a\n#secret'), 'a')
+        self.assertEqual(len(publisher.file_label('x' * 100)), 80)
+        for exc in (ValueError('x?token=secret'), OSError('private'), RuntimeError('private')):
+            self.assertNotIn('private', publisher.safe_diagnostic(exc))
+            self.assertNotIn('secret', publisher.safe_diagnostic(exc))
+
+    def test_dry_and_live_diagnostics_do_not_expose_vault_values(self):
+        academic = self.root/'academic'; academic.mkdir()
+        repo = self.root/'repo'; repo.mkdir()
+        note(self.source/'review?token=FILESECRET.md')
+        path = self.source/'review?token=FILESECRET.md'
+        path.write_text(path.read_text().replace('2026-11-22', 'x?t=DATESECRET'))
+        sources = {'academic': academic, 'log': self.source}
+        original = publisher.cmd
+        for dry in (True, False):
+            output = io.StringIO()
+            with patch.object(publisher, 'SOURCES', sources), patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', self.root/'state'), patch.object(publisher.os.path, 'ismount', return_value=True), patch('sys.argv', ['blog-publish'] + (['--dry-run'] if dry else [])), patch.object(publisher, 'cmd', wraps=publisher.cmd) as command, redirect_stdout(output), redirect_stderr(output):
+                if not dry:
+                    command.side_effect = lambda *args, **kwargs: original(*args, **kwargs) if args[0] == 'node' else (_ for _ in ()).throw(ValueError('CLONESECRET'))
+                    with self.assertRaises(ValueError): publisher.main()
+                else:
+                    publisher.main()
+            self.assertIn('[error] review: validation error', output.getvalue())
+            for secret in ('FILESECRET', 'DATESECRET', 'CLONESECRET'): self.assertNotIn(secret, output.getvalue())
+
+    def test_academic_absence_does_not_trigger_log_guard(self):
+        state = {'academic': {f'{n}.md': {} for n in range(4)}, 'log': {}}
+        publisher.guard_removals({'log': self.source}, state, False, {'log': publisher.snapshot(self.source, 'log')})
 
     def test_repo_immutable_images(self):
         desired = {'a.md': ('src/content/posts/a.md', b'---\ncover: "images/f/a.jpg"\npublish: true\n---\n![x](images/f/a.jpg)')}

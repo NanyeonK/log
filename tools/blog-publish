@@ -53,6 +53,7 @@ def convert(path, kind, parsed=None):
         text = path.read_text(encoding='utf-8')
         parsed = ({}, text) if kind == 'academic' and not re.match(r'\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)', text, re.S) else parse(text)
     data, body = parsed
+    if kind == 'log': body = trim_body(body)
     if kind == 'log' and type(data.get('publish')) is not bool:
         raise ValueError('publish must be a boolean')
     if data.get('publish') is not True:
@@ -96,13 +97,27 @@ def convert(path, kind, parsed=None):
 
 def digest(data): return hashlib.sha256(data).hexdigest()
 
+def trim_body(body):
+    # ECMAScript String.trim whitespace, as used by Astro's content loader.
+    return body.strip('\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff')
+
+def file_label(value):
+    name = str(value).rsplit('/', 1)[-1]
+    name = re.split(r'[?#]', name, maxsplit=1)[0]
+    return ''.join(c for c in name if not unicodedata.category(c).startswith('C'))[:80] or '[unnamed]'
+
+class ScanError(str):
+    def __new__(cls, exc):
+        obj = super().__new__(cls, str(exc))
+        obj.error_type = type(exc)
+        return obj
+
 def safe_diagnostic(value):
-    def redact(match):
-        try:
-            u = urlsplit(match.group())
-            return u.scheme + '://' + (u.hostname or '[redacted]') + u.path
-        except ValueError: return '[redacted URL]'
-    return re.sub(r'[A-Za-z][A-Za-z0-9+.-]*://[^\s\"\'<>]+', redact, str(value))
+    typ = getattr(value, 'error_type', type(value))
+    if issubclass(typ, OSError): return 'file or system operation failed'
+    if issubclass(typ, UnicodeError): return 'text encoding error'
+    if issubclass(typ, ValueError) or typ is str: return 'validation error'
+    return 'unexpected error'
 
 def load_state():
     p = DEFAULT/'state.json'
@@ -127,10 +142,11 @@ def markdown(body, urls=None):
 
 def image_refs(path, source, parsed=None, cache=None):
     data, body = parsed if parsed is not None else parse(path.read_text(encoding='utf-8'))
+    body = trim_body(body)
     refs = []
     for node in markdown(body)['nodes']:
         typ, line = node['type'], node.get('line', '?')
-        if typ == 'html' and not re.fullmatch(r'<!--(?:(?!-->)[\s\S])*-->', node.get('value', '')):
+        if typ == 'html':
             raise ValueError(f'raw HTML at line {line}')
         if typ == 'text' and '![[' in node.get('value', ''):
             raise ValueError(f'wiki-style image embed at line {line}')
@@ -198,6 +214,18 @@ def snapshot(source, kind):
     return result
 
 def scan(kind, source, errors=None, images=None, snap=None):
+    if kind == 'academic':
+        if not source.is_dir(): raise ValueError('source unavailable')
+        output = {}
+        for path in sorted(source.glob('*.md')):
+            if path.name.startswith('_'): continue
+            if path.is_symlink(): raise ValueError('symlinked source files are not allowed')
+            result = convert(path, kind)
+            if result:
+                dest, content = result
+                if dest in (v[0] for v in output.values()): raise ValueError('published slug collision')
+                output[path.name] = (dest, content)
+        return output
     snap = snapshot(source, kind) if snap is None else snap
     errors = errors if errors is not None else {}
     output, parsed_sources, image_sources, image_cache = {}, {}, {}, {}
@@ -210,6 +238,7 @@ def scan(kind, source, errors=None, images=None, snap=None):
             text = raw.decode('utf-8')
             if kind == 'academic': text = text.replace('\r\n', '\n').replace('\r', '\n')
             parsed = ({}, text) if kind == 'academic' and not re.match(r'\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)', text, re.S) else parse(text)
+            if kind == 'log': parsed = (parsed[0], trim_body(parsed[1]))
             parsed_sources[key] = parsed
             result = convert(path, kind, parsed)
             if not result: continue
@@ -228,7 +257,7 @@ def scan(kind, source, errors=None, images=None, snap=None):
             output[key] = (dest, content); image_sources[key] = refs
         except Exception as exc:
             if kind != 'log': raise
-            errors[key] = safe_diagnostic(exc)
+            errors[key] = ScanError(exc)
     if kind == 'log':
         withdrawn = {key for key, parsed in parsed_sources.items() if parsed[0].get('publish') is False}
         for key in list(errors):
@@ -309,15 +338,15 @@ def validate_image_base(base):
     try: public.port
     except ValueError: raise ValueError('invalid BLOG_IMAGE_PUBLIC_BASE port')
 
-def guard_absent(source, old, allow_mass, other_missing=0, snap=None):
+def guard_absent(source, old, allow_mass, snap=None):
     snap = snapshot(source, 'log') if snap is None else snap
     missing = set(old) - set(snap)
-    if (missing or other_missing) and not any(k.startswith('_TEMPLATE-') and '/' not in k and not isinstance(v, Exception) for k, v in snap.items()): raise ValueError('log source sentinel missing')
-    if len(missing) + other_missing > 2 and not allow_mass: raise ValueError('more than 2 absent posts; use --allow-mass-removal')
+    if missing and not any(k.startswith('_TEMPLATE-') and '/' not in k and not isinstance(v, Exception) for k, v in snap.items()): raise ValueError('log source sentinel missing')
+    if len(missing) > 2 and not allow_mass: raise ValueError('more than 2 absent posts; use --allow-mass-removal')
 
 def guard_removals(sources, state, allow_mass, snapshots=None):
-    snapshots = snapshots or {k: snapshot(sources[k], k) for k in REPOS}
-    guard_absent(sources['log'], state['log'], allow_mass, len(set(state['academic']) - set(snapshots['academic'])), snapshots['log'])
+    snapshots = snapshots or {'log': snapshot(sources['log'], 'log')}
+    guard_absent(sources['log'], state['log'], allow_mass, snap=snapshots['log'])
 
 def recover_pairs(desired, errors, old, repo):
     for key in errors:
@@ -402,21 +431,21 @@ def main():
     if args.dry_run:
         state = load_state()
         errors, images = {}, {}
-        snapshots = {k: snapshot(sources[k], k) for k in REPOS}
-        desired = {'academic': scan('academic', sources['academic'], snap=snapshots['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
+        snapshots = {'log': snapshot(sources['log'], 'log')}
+        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
         guard_removals(sources, state, args.allow_mass_removal, snapshots)
         if images: images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
-        for key, error in errors.items(): print(f'[error] {safe_diagnostic(key)}: {safe_diagnostic(error)}')
+        for key, error in errors.items(): print(f'[error] {file_label(key)}: {safe_diagnostic(error)}')
         recover_pairs(desired['log'], errors, state['log'], REPOS['log'])
         old_images = state.get('images', {}).get(image_key, {})
         transfers = repo_image_plan(images, old_images, REPOS['log']) if sink == 'repo' else image_plan(images, old_images)
-        for name, path in sorted(transfers.items()): print(f'[dry-run] image {sink}: {name} ({len(path)} bytes)')
+        for name, path in sorted(transfers.items()): print(f'[dry-run] image {sink}: {file_label(name)} ({len(path)} bytes)')
         print(f'[dry-run] image total: up to {sum(len(p) for p in images.values())} bytes (keys already present remotely are skipped)' if sink == 'r2' else f'[dry-run] image total: {sum(len(p) for p in transfers.values())} bytes')
         for name in sorted(set(state.get('images', {}).get(image_key, {})) - set(images)):
-            print(f'[notice] image no longer referenced: {name}')
+            print(f'[notice] image no longer referenced: {file_label(name)}')
         for kind, repo in REPOS.items():
             changes = plan(kind, repo, desired[kind], state[kind])
-            for op, dest, _ in changes: print(f'[dry-run] {kind}{(" en" if "/en/" in dest else " ko") if kind == "log" else ""}: {"remove" if op == "remove" else ("update" if current(repo, dest) is not None else "add")} {dest}')
+            for op, dest, _ in changes: print(f'[dry-run] {kind}{(" en" if "/en/" in dest else " ko") if kind == "log" else ""}: {"remove" if op == "remove" else ("update" if current(repo, dest) is not None else "add")} {file_label(dest)}')
             if not changes: print(f'[dry-run] {kind}: no changes')
         return
     DEFAULT.mkdir(parents=True, exist_ok=True)
@@ -424,10 +453,10 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = load_state()
         errors, images = {}, {}
-        snapshots = {k: snapshot(sources[k], k) for k in REPOS}
-        desired = {'academic': scan('academic', sources['academic'], snap=snapshots['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
+        snapshots = {'log': snapshot(sources['log'], 'log')}
+        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
         guard_removals(sources, state, args.allow_mass_removal, snapshots)
-        for key, error in errors.items(): print(f'[error] {safe_diagnostic(key)}: {safe_diagnostic(error)}', file=sys.stderr)
+        for key, error in errors.items(): print(f'[error] {file_label(key)}: {safe_diagnostic(error)}', file=sys.stderr)
         if images:
             images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
             if sink == 'r2' and (not remote or not shutil.which('rclone')): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE and rclone')
@@ -458,7 +487,7 @@ def main():
             image_states = state.get('images', {}).copy()
             old_images = image_states.get(image_key, {})
             transfers = repo_image_plan(images, old_images, clones['log']) if sink == 'repo' else image_plan(images, old_images)
-            for name in sorted(set(old_images) - set(images)): print(f'[notice] image no longer referenced: {name}')
+            for name in sorted(set(old_images) - set(images)): print(f'[notice] image no longer referenced: {file_label(name)}')
             # Preserve hashes for unreferenced images, including those belonging to failed posts.
             next_images = old_images.copy()
             next_images.update({name: digest(path) for name, path in images.items()})
