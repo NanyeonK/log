@@ -26,7 +26,7 @@ Use `images/YYYY-MM-DD-slug/NN.jpg` for cover and Markdown body images. Put loca
 
 Threat model: Exactly one publisher instance runs, under its lock. The R2 bucket prefix is written only by this publisher. Operator-set configuration (environment values, rclone config, site build settings) is trusted and validated only for obvious mistakes. Vault content is owner-written and may be malformed or half-saved; never trust it for paths.
 
-Post body images must use inline `![alt](images/<folder>/<file>)`, without a title. Destination must be literal, with no angle brackets. Folder and file segments contain only Unicode letters, digits, dot, underscore, or hyphen; spaces and parentheses are excluded to keep parsing and URL handling unambiguous. Extensions: jpg, jpeg, png, webp, gif, avif. Reference images, image definitions, footnote images, wiki embeds in text, and all raw HTML nodes, including comments, are rejected. Publisher trims leading and trailing body whitespace like Astro before validation, rewriting, and publication. Cover uses the same path form or an HTTPS URL. `publish` must be a YAML boolean.
+Post body images must use inline `![alt](images/<folder>/<file>)`, without a title. Destination must be literal, with no angle brackets. Folder and file segments contain only Unicode letters, digits, dot, underscore, or hyphen; spaces and parentheses are excluded to keep parsing and URL handling unambiguous. Extensions: jpg, jpeg, png, webp, gif, avif. Reference images, image definitions, footnote images, wiki embeds in text, and all raw HTML nodes, including comments, are rejected. Publisher trims leading and trailing body whitespace like Astro before validation, rewriting, and publication. Cover uses the same path form or an HTTPS URL. Markdown publication uses YAML boolean `publish: true`; explicit withdrawal also accepts unquoted `publish: false` or `publish: no`, case-insensitively. Ulysses publication uses a dated `publish` footer; withdrawal uses `publish: false` or `publish: no`.
 
 ### Go-live runbook
 
@@ -50,10 +50,12 @@ Publisher decisions use the same source snapshot for both languages:
 
 | Source state | Published result |
 | --- | --- |
-| Korean parses and `publish: false`, even with other errors; or Korean absent | Withdraw Korean and English |
-| Korean unparseable, `publish: true` with validation or image error, or `publish` neither boolean | Preserve both |
+| Korean explicitly `publish: false` or `publish: no`, case-insensitive; or Korean absent | Withdraw Korean and English, subject to removal guards |
+| Korean present but invalid, including missing or misplaced footer, empty publish value, parsing, conversion or image error | Preserve previously published Korean and English; warn |
 | Korean valid and `publish: true` | Publish or update Korean, subject to English errors |
-| English parses and `publish: false`, even with other errors; or English absent | Withdraw English; Korean follows its own state |
-| English unparseable, `publish: true` with validation or image error, or `publish` neither boolean | Preserve both unless Korean explicitly withdraws |
+| English explicitly `publish: false` or `publish: no`, case-insensitive; or English absent | Withdraw English; Korean follows its own state |
+| English present but invalid, including missing or misplaced footer, empty publish value, parsing, conversion or image error | Preserve previously published pair unless Korean explicitly withdraws or is absent; warn |
+
+Never-published sheets without a valid footer remain unpublished. Academic removals stop when all tracked posts or more than two posts would be removed, unless `--allow-mass-removal` is set.
 
 Tags are NFC-normalized, stripped, emptied tags dropped, and duplicates removed in first-seen order. Identical tags across posts are shared.

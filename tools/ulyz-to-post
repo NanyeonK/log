@@ -26,7 +26,7 @@ def escape(value):
     if '%%' in value or '++' in value: raise ValueError('unparsed comment marker')
     return re.sub(r'([\\`*_{}\[\]()#+.!|>~-])', r'\\\1', value)
 
-def read_post(raw, slug):
+def read_post(raw, slug, status=None):
     if not slug or '/' in slug or '\\' in slug or '..' in slug:
         raise ValueError('invalid image slug')
     try:
@@ -174,8 +174,10 @@ def read_post(raw, slug):
                 if key in footer: raise ValueError('duplicate footer key ' + key)
                 footer[key] = value
             body = body[:n]
-        data = {'title': title, 'publish': bool(footer.get('publish'))}
-        if footer.get('publish'):
+        explicit = footer.get('publish', '').lower() in ('false', 'no')
+        if status is not None: status['withdrawn'] = explicit
+        data = {'title': title, 'publish': bool(footer.get('publish')) and not explicit}
+        if data['publish']:
             date = footer['publish']
             if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date): raise ValueError('invalid publish date')
             datetime.date.fromisoformat(date); data['date'] = date

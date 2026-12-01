@@ -69,7 +69,7 @@ class PublisherRegression(unittest.TestCase):
         academic = self.root/'academic'; academic.mkdir()
         repo = self.root/'site'; repo.mkdir()
         state = self.root/'state'
-        with patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', state), patch('sys.argv', ['blog-publish', '--dry-run', '--source-log', str(self.source), '--source-academic', str(academic)]), patch.dict(os.environ, {'BLOG_IMAGE_SINK':'r2', 'BLOG_IMAGE_PUBLIC_BASE':'https://images.example'}, clear=False), redirect_stdout(io.StringIO()) as output:
+        with patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', state), patch.object(publisher.shutil, 'which', return_value='/mock/rclone'), patch('sys.argv', ['blog-publish', '--dry-run', '--source-log', str(self.source), '--source-academic', str(academic)]), patch.dict(os.environ, {'BLOG_IMAGE_SINK':'r2', 'BLOG_IMAGE_PUBLIC_BASE':'https://images.example', 'BLOG_IMAGE_REMOTE':'r2:bucket/images'}, clear=False), redirect_stdout(io.StringIO()) as output:
             publisher.main()
         text = output.getvalue()
         for value in ('log ko: add', 'log en: add', '5994471abb01-a.jpg (5 bytes)', 'total: up to 5 bytes (keys already present remotely are skipped)'): self.assertIn(value, text)

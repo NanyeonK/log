@@ -249,7 +249,7 @@ def snapshot(source, kind):
             for fd in reversed(fds): os.close(fd)
     return result
 
-def scan(kind, source, errors=None, images=None, snap=None):
+def scan(kind, source, errors=None, images=None, snap=None, tracked=None):
     if kind == 'academic':
         if not source.is_dir(): raise ValueError('source unavailable')
         output = {}
@@ -264,6 +264,7 @@ def scan(kind, source, errors=None, images=None, snap=None):
         return output
     snap = snapshot(source, kind) if snap is None else snap
     errors = errors if errors is not None else {}
+    tracked = tracked or {}
     output, parsed_sources, image_sources, image_cache = {}, {}, {}, {}
     def counterpart(key):
         base = key.removeprefix('en/')
@@ -284,29 +285,43 @@ def scan(kind, source, errors=None, images=None, snap=None):
     for key in sorted(snap, key=lambda x: (x.startswith('en/'), x)):
         if Path(key).name.startswith('_'): continue
         path = source/key
+        phase = 'source read'
         try:
             raw = snap[key]
             if isinstance(raw, Exception): raise raw
             if key in clashes: raise ValueError(clashes[key])
             if path.suffix == '.ulyz':
+                phase = 'Ulysses conversion'
                 rawslug = re.sub(r'^\d{4}-\d{2}-\d{2}-', '', path.stem)
                 slug = slugify(rawslug)
                 if not slug: raise ValueError('no usable slug')
                 image_slug = slug + '-' + digest(key.encode())[:16]
-                parsed_data, body, extracted = ulyz.read_post(raw, image_slug)
+                status = {}
+                parsed_data, body, extracted = ulyz.read_post(raw, image_slug, status)
+                if not parsed_data['publish'] and not status.get('withdrawn'):
+                    base = str(Path(key.removeprefix('en/')).with_suffix(''))
+                    if any(str(Path(k.removeprefix('en/')).with_suffix('')) == base for k in tracked):
+                        raise ValueError('missing or invalid publish footer')
                 parsed = (parsed_data, body)
             else:
                 extracted = {}
+                phase = 'text decoding'
                 text = raw.decode('utf-8')
             if path.suffix != '.ulyz' and kind == 'academic': text = text.replace('\r\n', '\n').replace('\r', '\n')
-            if path.suffix != '.ulyz': parsed = parse(text)
+            if path.suffix != '.ulyz':
+                phase = 'front matter parsing'
+                parsed = parse(text)
+                if re.search(r'(?im)^publish\s*:\s*(?:false|no)\s*(?:#.*)?$', text.split('---', 2)[1]):
+                    parsed[0]['publish'] = False
             if kind == 'log': parsed = (parsed[0], trim_body(parsed[1]))
             parsed_sources[key] = parsed
+            phase = 'post validation'
             result = convert(path, kind, parsed)
             if not result: continue
             if kind == 'log' and key.startswith('en/'):
                 ko = counterpart(key)
                 if ko not in output: continue
+            phase = 'image validation'
             refs = extracted if path.suffix == '.ulyz' else image_refs(path, source, parsed, image_cache)
             dest, content = result
             if kind == 'log' and key.startswith('en/'): dest = output[counterpart(key)][0].replace('src/content/posts/', 'src/content/posts/en/', 1)
@@ -319,7 +334,9 @@ def scan(kind, source, errors=None, images=None, snap=None):
             output[key] = (dest, content); image_sources[key] = refs
         except Exception as exc:
             if kind != 'log': raise
-            errors[key] = ScanError(ValueError(f'{key}: {exc}') if path.suffix == '.ulyz' else exc)
+            error = ScanError(ValueError(f'{key}: {exc}') if path.suffix == '.ulyz' else exc)
+            error.phase = phase
+            errors[key] = error
     if kind == 'log':
         withdrawn = {key for key, parsed in parsed_sources.items() if parsed[0].get('publish') is False}
         for key in list(errors):
@@ -490,9 +507,32 @@ def guard_absent(source, old, allow_mass, snap=None):
     if missing and not any(k.startswith('_TEMPLATE-') and '/' not in k and not isinstance(v, Exception) for k, v in snap.items()): raise ValueError('log source sentinel missing')
     if len(missing) > 2 and not allow_mass: raise ValueError('more than 2 absent posts; use --allow-mass-removal')
 
-def guard_removals(sources, state, allow_mass, snapshots=None):
+def guard_removals(sources, state, allow_mass, snapshots=None, academic_desired=None):
     snapshots = snapshots or {'log': snapshot(sources['log'], 'log')}
     guard_absent(sources['log'], state['log'], allow_mass, snap=snapshots['log'])
+    if academic_desired is not None and not allow_mass:
+        old = state['academic']
+        desired_paths = {v[0] for v in academic_desired.values()}
+        removed = sum(1 for key, item in old.items() if item.get('path', key) not in desired_paths)
+        if removed and (removed == len(old) or removed > 2):
+            raise ValueError('academic mass removal; use --allow-mass-removal')
+
+def image_precondition(images, sink, remote):
+    if images and sink == 'r2' and (not remote or not shutil.which('rclone')):
+        message = 'r2 images require named BLOG_IMAGE_REMOTE and rclone'
+        print(f'[error] {message}', file=sys.stderr)
+        raise ValueError(message)
+
+def report_scan_errors(errors, tracked):
+    for key, error in errors.items():
+        base = str(Path(key.removeprefix('en/')).with_suffix(''))
+        was_published = any(str(Path(k.removeprefix('en/')).with_suffix('')) == base for k in tracked)
+        safe_reasons = {'missing or incomplete front matter', 'front matter must be a mapping', 'publish must be a boolean', 'tags required', 'unsupported tag segment', 'missing, symlinked or unsafe image'}
+        if key.endswith('.ulyz') or 'collision:' in str(error): reason = str(error)
+        elif was_published and str(error) in safe_reasons: reason = str(error)
+        elif was_published: reason = f'{getattr(error, "phase", "paired source")}: {safe_diagnostic(error)}'
+        else: reason = safe_diagnostic(error)
+        print(f'[{"warning" if was_published else "error"}] {file_label(key)}: {reason}', file=sys.stderr)
 
 def recover_pairs(desired, errors, old, repo):
     collision_slugs = {slugify(re.sub(r'^\d{4}-\d{2}-\d{2}-', '', Path(key).stem))
@@ -586,13 +626,14 @@ def main():
         state = load_state()
         errors, images = {}, {}
         snapshots = {'log': snapshot(sources['log'], 'log')}
-        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
-        guard_removals(sources, state, args.allow_mass_removal, snapshots)
+        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'], state['log'])}
+        guard_removals(sources, state, args.allow_mass_removal, snapshots, desired['academic'])
         for key, raw in snapshots['log'].items():
             if key.endswith('.ulyz') and key not in desired['log'] and key not in errors and not isinstance(raw, Exception):
                 print(f'[dry-run] skipped: {file_label(key)}')
         if images: images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
-        for key, error in errors.items(): print(f'[error] {file_label(key)}: {error if key.endswith('.ulyz') or 'collision:' in str(error) else safe_diagnostic(error)}')
+        report_scan_errors(errors, state['log'])
+        image_precondition(images, sink, remote)
         recover_pairs(desired['log'], errors, state['log'], REPOS['log'])
         old_images = state.get('images', {}).get(image_key, {})
         transfers = repo_image_plan(images, old_images, REPOS['log']) if sink == 'repo' else image_plan(images, old_images)
@@ -611,14 +652,14 @@ def main():
         state = load_state()
         errors, images = {}, {}
         snapshots = {'log': snapshot(sources['log'], 'log')}
-        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
-        guard_removals(sources, state, args.allow_mass_removal, snapshots)
+        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'], state['log'])}
+        guard_removals(sources, state, args.allow_mass_removal, snapshots, desired['academic'])
         archive_desired, archive_images = desired['log'].copy(), images.copy()
         archive_dir = os.environ.get('BLOG_ARCHIVE_DIR')
-        for key, error in errors.items(): print(f'[error] {file_label(key)}: {error if key.endswith('.ulyz') or 'collision:' in str(error) else safe_diagnostic(error)}', file=sys.stderr)
+        report_scan_errors(errors, state['log'])
         if images:
             images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
-            if sink == 'r2' and (not remote or not shutil.which('rclone')): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE and rclone')
+            image_precondition(images, sink, remote)
         # Main must contain the reviewed posts collection before either site is pushed.
         with tempfile.TemporaryDirectory(prefix='blog-publish-') as temp:
             clones = {}
@@ -638,10 +679,17 @@ def main():
                 if 'images' in pending: state['images'] = pending['images']
                 save_json(DEFAULT/'state.json', state)
                 journal.unlink()
+                errors, images = {}, {}
+                desired['log'] = scan('log', sources['log'], errors, images, snapshots['log'], state['log'])
+                archive_desired, archive_images = desired['log'].copy(), images.copy()
+                report_scan_errors(errors, state['log'])
+                if images:
+                    images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
+                    image_precondition(images, sink, remote)
             config = (clones['log']/'src/content.config.ts').read_text()
             if 'collections = { posts }' not in config:
                 raise ValueError('log main lacks the reviewed posts collection; live publishing is disabled')
-            guard_removals(sources, state, args.allow_mass_removal, snapshots)
+            guard_removals(sources, state, args.allow_mass_removal, snapshots, desired['academic'])
             recover_pairs(desired['log'], errors, state['log'], clones['log'])
             image_states = state.get('images', {}).copy()
             old_images = image_states.get(image_key, {})
