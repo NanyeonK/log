@@ -252,13 +252,30 @@ def snapshot(source, kind):
 def scan(kind, source, errors=None, images=None, snap=None, tracked=None):
     if kind == 'academic':
         if not source.is_dir(): raise ValueError('source unavailable')
+        tracked = tracked or {}
         output = {}
         for path in sorted(source.glob('*.md')):
             if path.name.startswith('_'): continue
             if path.is_symlink(): raise ValueError('symlinked source files are not allowed')
-            result = convert(path, kind)
+            try:
+                text = path.read_text(encoding='utf-8')
+                parsed = parse(text)
+                value = parsed[0].get('publish')
+                if value is False or (isinstance(value, str) and value.lower() in ('false', 'no')):
+                    continue
+                if value is not True and path.name in tracked:
+                    raise ValueError('publish must be a boolean')
+                result = convert(path, kind, parsed)
+            except Exception as exc:
+                if path.name not in tracked:
+                    # Preserve the existing handling of files without front matter.
+                    if isinstance(exc, ValueError) and str(exc) == 'missing or incomplete front matter': continue
+                    raise
+                print(f'[warning] {file_label(path.name)}: {safe_diagnostic(exc)}', file=sys.stderr)
+                result = (tracked[path.name]['path'], None)
             if result:
                 dest, content = result
+                if path.name in tracked: dest = tracked[path.name]['path']
                 if dest in (v[0] for v in output.values()): raise ValueError('published slug collision')
                 output[path.name] = (dest, content)
         return output
@@ -550,6 +567,13 @@ def recover_pairs(desired, errors, old, repo):
                 data = current(repo, item['path'])
                 if data is not None: desired[prior] = (item['path'], data)
 
+def recover_academic(desired, repo):
+    for key, (dest, data) in desired.items():
+        if data is None:
+            data = current(repo, dest)
+            if data is None: raise ValueError('tracked academic destination missing')
+            desired[key] = (dest, data)
+
 def current(repo, dest):
     p = repo/dest
     if not p.resolve().is_relative_to(repo.resolve()) or any(part.is_symlink() for part in [p, *list(p.parents)[:len(Path(dest).parts)-1]]): raise ValueError(f'symlink or unsafe destination: {dest}')
@@ -627,7 +651,7 @@ def main():
         state = load_state()
         errors, images = {}, {}
         snapshots = {'log': snapshot(sources['log'], 'log')}
-        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'], state['log'])}
+        desired = {'academic': scan('academic', sources['academic'], tracked=state['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'], state['log'])}
         guard_removals(sources, state, args.allow_mass_removal, snapshots, desired['academic'])
         for key, raw in snapshots['log'].items():
             if key.endswith('.ulyz') and key not in desired['log'] and key not in errors and not isinstance(raw, Exception):
@@ -636,6 +660,7 @@ def main():
         report_scan_errors(errors, state['log'])
         image_precondition(images, sink, remote)
         recover_pairs(desired['log'], errors, state['log'], REPOS['log'])
+        recover_academic(desired['academic'], REPOS['academic'])
         old_images = state.get('images', {}).get(image_key, {})
         transfers = repo_image_plan(images, old_images, REPOS['log']) if sink == 'repo' else image_plan(images, old_images)
         for name, path in sorted(transfers.items()): print(f'[dry-run] image {sink}: {file_label(name)} ({len(path)} bytes)')
@@ -653,7 +678,7 @@ def main():
         state = load_state()
         errors, images = {}, {}
         snapshots = {'log': snapshot(sources['log'], 'log')}
-        desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'], state['log'])}
+        desired = {'academic': scan('academic', sources['academic'], tracked=state['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'], state['log'])}
         guard_removals(sources, state, args.allow_mass_removal, snapshots, desired['academic'])
         archive_desired, archive_images = desired['log'].copy(), images.copy()
         archive_dir = os.environ.get('BLOG_ARCHIVE_DIR')
@@ -681,6 +706,7 @@ def main():
                 save_json(DEFAULT/'state.json', state)
                 journal.unlink()
                 errors, images = {}, {}
+                desired['academic'] = scan('academic', sources['academic'], tracked=state['academic'])
                 desired['log'] = scan('log', sources['log'], errors, images, snapshots['log'], state['log'])
                 archive_desired, archive_images = desired['log'].copy(), images.copy()
                 report_scan_errors(errors, state['log'])
@@ -692,6 +718,7 @@ def main():
                 raise ValueError('log main lacks the reviewed posts collection; live publishing is disabled')
             guard_removals(sources, state, args.allow_mass_removal, snapshots, desired['academic'])
             recover_pairs(desired['log'], errors, state['log'], clones['log'])
+            recover_academic(desired['academic'], clones['academic'])
             image_states = state.get('images', {}).copy()
             old_images = image_states.get(image_key, {})
             transfers = repo_image_plan(images, old_images, clones['log']) if sink == 'repo' else image_plan(images, old_images)

@@ -55,6 +55,9 @@ Publisher decisions use the same source snapshot for both languages:
 | Korean valid and `publish: true` | Publish or update Korean, subject to English errors |
 | English explicitly `publish: false` or `publish: no`, case-insensitive; or English absent | Withdraw English; Korean follows its own state |
 | English present but invalid, including missing or misplaced footer, empty publish value, parsing, conversion or image error | Preserve previously published pair unless Korean explicitly withdraws or is absent; warn |
+| Academic source absent or explicitly `publish: false` or `publish: no`, case-insensitive | Withdraw academic post, subject to removal guards |
+| Academic source present but invalid or missing a valid publish value | Preserve previously published post; warn |
+| Academic source valid and `publish: true` | Publish or update at tracked destination; title-derived fallback slug applies only at first publication |
 
 Never-published sheets without a valid footer remain unpublished. Academic removals stop when all tracked posts or more than two posts would be removed, unless `--allow-mass-removal` is set.
 
