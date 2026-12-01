@@ -139,8 +139,8 @@ def read_post(raw, slug):
                 kinds.extend(t.get('kind', '') for t in tags)
             if len(kinds) > 1: raise ValueError('multiple paragraph kinds')
             kind = kinds[0] if kinds else ''
-            if kind == 'comment':
-                paras.append((kind, '', '', False, False))
+            if kind in ('comment', 'filename'):
+                paras.append((kind, '', '', True, False))
                 continue
             copy = ET.Element('p'); copy.text = p.text
             for c in p:
@@ -198,7 +198,7 @@ def read_post(raw, slug):
         elif image_order: data['cover'] = image_order[0]
         output = []
         for kind, content, _, _, _ in body:
-            if kind == 'comment': continue  # ASSUMPTION: paragraph comment denotes private content.
+            if kind in ('comment', 'filename'): continue
             if kind.startswith('heading'): content = '#' * int(kind[-1]) + ' ' + content
             elif kind == 'unorderedList': content = '- ' + content
             elif kind == 'orderedList': content = '1. ' + content
