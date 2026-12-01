@@ -57,7 +57,9 @@ Publisher decisions use the same source snapshot for both languages:
 | English present but invalid, including missing or misplaced footer, empty publish value, parsing, conversion or image error | Preserve previously published pair unless Korean explicitly withdraws or is absent; warn |
 | Academic source absent or explicitly `publish: false` or `publish: no`, case-insensitive | Withdraw academic post, subject to removal guards |
 | Academic source present but invalid or missing a valid publish value | Preserve previously published post; warn |
-| Academic source valid and `publish: true` | Publish or update at tracked destination; title-derived fallback slug applies only at first publication |
+| Academic source valid and `publish: true` | Publish or update at tracked destination |
+
+For both sites, destination slugs come only from source filenames, after removing an optional date prefix. Files with no usable filename slug are rejected with a per-file error; if already tracked, their published versions remain at tracked paths with a warning. Rename such files to publish changes. Academic Ulysses sheets with embedded images are unsupported.
 
 Never-published sheets without a valid footer remain unpublished. Academic removals stop when all tracked posts or more than two posts would be removed, unless `--allow-mass-removal` is set.
 

@@ -56,6 +56,11 @@ def slugify(value):
     value = unicodedata.normalize('NFKC', value).lower()
     return re.sub(r'-+', '-', ''.join(c if c.isalnum() else '-' for c in value)).strip('-')
 
+def filename_slug(path):
+    slug = slugify(re.sub(r'^\d{4}-\d{2}-\d{2}-', '', path.stem))
+    if not slug: raise ValueError('file name has no usable slug; rename the file')
+    return slug
+
 def convert(path, kind, parsed=None):
     if parsed is None:
         text = path.read_text(encoding='utf-8')
@@ -73,9 +78,7 @@ def convert(path, kind, parsed=None):
         raise ValueError(f'{path.name}: title, date and tags are invalid')
     date = date[:10]
     datetime.date.fromisoformat(date)
-    rawslug = re.sub(r'^\d{4}-\d{2}-\d{2}-', '', path.stem)
-    slug = slugify(rawslug) or slugify(title)
-    if not slug: raise ValueError(f'{path.name}: no usable slug')
+    slug = filename_slug(path)
     if kind == 'academic':
         out = {'title': title, 'date': date, 'draft': False, 'tags': tags}
         dest = f'content/blog/{slug}/index.md'
@@ -113,6 +116,9 @@ def file_label(value):
     name = str(value).rsplit('/', 1)[-1]
     name = re.split(r'[?#]', name, maxsplit=1)[0]
     return ''.join(c for c in name if not unicodedata.category(c).startswith('C'))[:80] or '[unnamed]'
+
+def slug_error_label(value):
+    return ''.join(c for c in str(value) if not unicodedata.category(c).startswith('C')) or '[unnamed]'
 
 class ScanError(str):
     def __new__(cls, exc):
@@ -254,12 +260,24 @@ def scan(kind, source, errors=None, images=None, snap=None, tracked=None):
         if not source.is_dir(): raise ValueError('source unavailable')
         tracked = tracked or {}
         output = {}
-        for path in sorted(source.glob('*.md')):
+        for path in sorted([*source.glob('*.md'), *source.glob('*.ulyz')]):
             if path.name.startswith('_'): continue
-            if path.is_symlink(): raise ValueError('symlinked source files are not allowed')
             try:
-                text = path.read_text(encoding='utf-8')
-                parsed = parse(text)
+                if path.is_symlink(): raise ValueError('symlinked source files are not allowed')
+                slug = filename_slug(path)
+                if path.suffix == '.ulyz':
+                    status = {}
+                    with path.open('rb') as stream:
+                        raw = stream.read(ulyz.MAX_TOTAL + 1)
+                    if len(raw) > ulyz.MAX_TOTAL: raise ValueError('archive size limit')
+                    data, body, extracted = ulyz.read_post(raw, slug, status)
+                    if extracted: raise ValueError('academic Ulysses images are unsupported')
+                    if not data['publish'] and not status.get('withdrawn') and path.name in tracked:
+                        raise ValueError('missing or invalid publish footer')
+                    parsed = (data, body)
+                else:
+                    text = path.read_text(encoding='utf-8')
+                    parsed = parse(text)
                 value = parsed[0].get('publish')
                 if value is False or (isinstance(value, str) and value.lower() in ('false', 'no')):
                     continue
@@ -267,11 +285,11 @@ def scan(kind, source, errors=None, images=None, snap=None, tracked=None):
                     raise ValueError('publish must be a boolean')
                 result = convert(path, kind, parsed)
             except Exception as exc:
-                if path.name not in tracked:
-                    # Preserve the existing handling of files without front matter.
-                    if isinstance(exc, ValueError) and str(exc) == 'missing or incomplete front matter': continue
-                    raise
-                print(f'[warning] {file_label(path.name)}: {safe_diagnostic(exc)}', file=sys.stderr)
+                reason = str(exc) if str(exc) == 'file name has no usable slug; rename the file' else safe_diagnostic(exc)
+                label = slug_error_label(path.name) if reason == 'file name has no usable slug; rename the file' else file_label(path.name)
+                print(f'[error] {label}: {reason}', file=sys.stderr)
+                if path.name not in tracked: continue
+                print(f'[warning] {label}: {reason}', file=sys.stderr)
                 result = (tracked[path.name]['path'], None)
             if result:
                 dest, content = result
@@ -294,6 +312,7 @@ def scan(kind, source, errors=None, images=None, snap=None, tracked=None):
         if Path(key).name.startswith('_'): continue
         stem = re.sub(r'^\d{4}-\d{2}-\d{2}-', '', Path(key).stem)
         identity = (key.startswith('en/'), slugify(stem))
+        if not identity[1]: continue
         seen.setdefault(identity, []).append(key)
     for members in seen.values():
         if len(members) > 1:
@@ -306,12 +325,10 @@ def scan(kind, source, errors=None, images=None, snap=None, tracked=None):
         try:
             raw = snap[key]
             if isinstance(raw, Exception): raise raw
+            slug = filename_slug(path)
             if key in clashes: raise ValueError(clashes[key])
             if path.suffix == '.ulyz':
                 phase = 'Ulysses conversion'
-                rawslug = re.sub(r'^\d{4}-\d{2}-\d{2}-', '', path.stem)
-                slug = slugify(rawslug)
-                if not slug: raise ValueError('no usable slug')
                 image_slug = slug + '-' + digest(key.encode())[:16]
                 status = {}
                 parsed_data, body, extracted = ulyz.read_post(raw, image_slug, status)
@@ -358,6 +375,7 @@ def scan(kind, source, errors=None, images=None, snap=None, tracked=None):
     if kind == 'log':
         withdrawn = {key for key, parsed in parsed_sources.items() if parsed[0].get('publish') is False}
         for key in list(errors):
+            if 'file name has no usable slug; rename the file' in str(errors[key]): continue
             if key in clashes: continue
             base = counterpart(key)
             if base not in snap or base in withdrawn:
@@ -546,11 +564,13 @@ def report_scan_errors(errors, tracked):
         base = str(Path(key.removeprefix('en/')).with_suffix(''))
         was_published = any(str(Path(k.removeprefix('en/')).with_suffix('')) == base for k in tracked)
         safe_reasons = {'missing or incomplete front matter', 'front matter must be a mapping', 'publish must be a boolean', 'tags required', 'unsupported tag segment', 'missing, symlinked or unsafe image'}
-        if key.endswith('.ulyz') or 'collision:' in str(error): reason = str(error)
+        if 'file name has no usable slug; rename the file' in str(error): reason = 'file name has no usable slug; rename the file'
+        elif key.endswith('.ulyz') or 'collision:' in str(error): reason = str(error)
         elif was_published and str(error) in safe_reasons: reason = str(error)
         elif was_published: reason = f'{getattr(error, "phase", "paired source")}: {safe_diagnostic(error)}'
         else: reason = safe_diagnostic(error)
-        print(f'[{"warning" if was_published else "error"}] {file_label(key)}: {reason}', file=sys.stderr)
+        label = slug_error_label(key) if reason == 'file name has no usable slug; rename the file' else file_label(key)
+        print(f'[{"warning" if was_published else "error"}] {label}: {reason}', file=sys.stderr)
 
 def recover_pairs(desired, errors, old, repo):
     collision_slugs = {slugify(re.sub(r'^\d{4}-\d{2}-\d{2}-', '', Path(key).stem))
