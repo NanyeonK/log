@@ -310,8 +310,7 @@ class SnapshotRules(unittest.TestCase):
         self.assertEqual([(x[0], x[1]) for x in self.changes()], [('remove', 'src/content/posts/en/a.md')])
     def test_parser_rejections_and_comments(self):
         image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'a')
-        for body, expected in [('![x][a]\n\n[a]: images/f/a.jpg', 'imageReference'),
-                               ('[a]: images/f/a.jpg', 'definition'),
+        for body, expected in [('[a]: images/f/a.jpg', 'definition'),
                                ('Text[^a]\n\n[^a]: ![x](images/f/a.jpg)', 'footnote'),
                                ('![x](images/f/a.jpg "title")', 'title'),
                                ('![x](images/f/a?secret.jpg)', 'invalid image'),
@@ -320,6 +319,64 @@ class SnapshotRules(unittest.TestCase):
             self.assertIn(expected, self.scan()[1]['a.md'])
         note(self.source/'a.md', '', '<!-- comment -->')
         self.assertIn('raw HTML', self.scan()[1]['a.md'])
+    def test_full_reference_images_and_rewrites(self):
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'a')
+        body = '![one][Image-1] and ![two][image-1]\n\n![inline](images/f/a.jpg)\n\n[image-1]:\timages/f/a.jpg'
+        for base in (None, 'https://cdn.example/images'):
+            note(self.source/'a.md', '', body)
+            posts, errors, images = self.scan(); self.assertFalse(errors)
+            publisher.prepare_images(posts, images, base)
+            content = posts['a.md'][1].decode()
+            url = (base or 'images') + '/f/ca978112ca1b-a.jpg'
+            self.assertIn('[image-1]:\t' + url, content)
+            self.assertIn('![inline](' + url + ')', content)
+            self.assertEqual(content.count(url), 2)
+    def test_reference_image_rejections(self):
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'a')
+        cases = ('![x][a]\n\n[a]: images/f/a.jpg\n\n[A]: images/f/a.jpg',
+                 '![x][missing]', '![x][]\n\n[x]: images/f/a.jpg',
+                 '![x]\n\n[x]: images/f/a.jpg', '![x][]', '![x]',
+                 '![x][a]\n\n[a]: images/f/a.jpg "title"',
+                 '![x][a]\n\n[a]: https://example.com/a.jpg',
+                 '![x][a]\n\n[a]: images/../a.jpg',
+                 '![x][a]\n\n[a]: <images/f/a.jpg>',
+                 'Text[^a]\n\n[^a]: ![x][b]\n\n[b]: images/f/a.jpg')
+        for body in cases:
+            with self.subTest(body=body):
+                note(self.source/'a.md', '', body)
+                self.assertTrue(self.scan()[1])
+        note(self.source/'a.md', '', '[link][a]\n\n[a]: https://example.com')
+        self.assertFalse(self.scan()[1])
+
+    def test_review_seven_image_rejections(self):
+        image = self.source/'images/f/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'a')
+        cases = ('![*x*][missing]', '![first\nsecond][missing]',
+                 '![<b>x</b>][image-1]\n\n[image-1]: images/f/a.jpg',
+                 '![<b>x</b>](images/f/a.jpg)',
+                 '![x][a] [open][a]\n\n[a]: images/f/a.jpg',
+                 'Text ![x\\] literal only', 'Text ![ literal prose')
+        for body in cases:
+            with self.subTest(body=body):
+                with self.assertRaises(ValueError):
+                    publisher.image_refs(self.source/'a.md', self.source, ({}, body))
+        shared = '![x][a] [open][A]\n\n[a]: images/f/a.jpg'
+        self.assertEqual(publisher.markdown(shared, {'images/f/a.jpg': 'images/f/new.jpg'})['body'], shared)
+
+    def test_image_markers_in_code_and_escaped_text(self):
+        body = r'\![literal] and `![code]`' + '\n\n```\n![code]\n```'
+        self.assertEqual(publisher.image_refs(self.source/'a.md', self.source, ({}, body)), {})
+        with self.assertRaises(ValueError):
+            publisher.image_refs(self.source/'a.md', self.source, ({}, r'\\![literal]'))
+
+    def test_reference_rewrite_spaces_crlf_no_final_newline(self):
+        body = '![x][a]\r\n\r\n[a]:   images/f/a.jpg'
+        self.assertEqual(publisher.image_refs(self.source/'a.md', self.source, ({}, body), {'images/f/a.jpg': b'a'}), {'f/a.jpg': b'a'})
+        for base in (None, 'https://cdn.example/images'):
+            with self.subTest(base=base):
+                posts = {'a.md': ('a.md', ('---\ntitle: "t"\n---\n' + body).encode())}
+                publisher.prepare_images(posts, {'f/a.jpg': b'a'}, base)
+                url = (base or 'images') + '/f/ca978112ca1b-a.jpg'
+                self.assertTrue(posts['a.md'][1].endswith(('![x][a]\r\n\r\n[a]:   ' + url).encode()))
     def test_literal_image_allowlist_and_wiki_text(self):
         image = self.source/'images/폴더/a.jpg'; image.parent.mkdir(parents=True); image.write_bytes(b'a')
         for body in ('![x](<images/폴더/a.jpg>)', '![x](images/폴더/a(b).jpg)', '![x](images/폴더/a%20b.jpg)'):
@@ -405,3 +462,75 @@ class SnapshotRules(unittest.TestCase):
         posts, errors, _ = self.scan()
         self.assertFalse(errors)
         for name in ('a.md', 'b.md', 'c.md'): self.assertIn(name, posts)
+
+class UlyssesIntegrationTests(PublisherRegression):
+    def sheet(self, name, published=True):
+        import zipfile
+        path = self.source/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        footer = '<p><tags><tag kind="divider">----</tag></tags></p><p>publish: 2026-12-01</p><p>tags: test</p>' if published else ''
+        with zipfile.ZipFile(path, 'w') as z:
+            z.writestr('sheet.ulysses/Content.xml', '<sheet><string><p>Title</p><p>Body</p>'+footer+'</string></sheet>')
+        return path
+
+    def test_ulyz_pair_with_md_and_withdrawal(self):
+        self.sheet('a.ulyz'); note(self.source/'en/a.md')
+        posts, errors, _ = self.scan()
+        self.assertFalse(errors); self.assertEqual(set(posts), {'a.ulyz', 'en/a.md'})
+        self.sheet('a.ulyz', False)
+        self.assertFalse(self.scan()[0])
+
+    def test_clash_names_both(self):
+        self.sheet('a.ulyz'); note(self.source/'a.md')
+        posts, errors, _ = self.scan()
+        self.assertFalse(posts)
+        self.assertIn('a.md', str(errors['a.ulyz']))
+        self.assertIn('a.ulyz', str(errors['a.ulyz']))
+
+    def test_archive_copy_and_refuse_source(self):
+        self.sheet('a.ulyz')
+        posts, errors, images = self.scan(); self.assertFalse(errors)
+        publisher.archive_posts(self.root/'archive', self.source, posts, images)
+        self.assertIn('Body', (self.root/'archive/a.md').read_text())
+        with self.assertRaisesRegex(ValueError, 'inside source'):
+            publisher.archive_posts(self.source/'archive', self.source, posts, images)
+
+    def test_ulyz_dry_run(self):
+        self.sheet('a.ulyz'); self.sheet('skipped.ulyz', False)
+        academic = self.root/'academic'; academic.mkdir()
+        repo = self.root/'site'; repo.mkdir()
+        with patch.object(publisher, 'REPOS', {'academic': repo, 'log': repo}), patch.object(publisher, 'DEFAULT', self.root/'state'), patch('sys.argv', ['blog-publish', '--dry-run', '--source-log', str(self.source), '--source-academic', str(academic)]), patch.dict(os.environ, {'BLOG_IMAGE_SINK':'repo', 'BLOG_ARCHIVE_DIR':str(self.root/'archive')}, clear=False), redirect_stdout(io.StringIO()) as output:
+            publisher.main()
+        self.assertIn('log ko: add a.md', output.getvalue())
+        self.assertIn('skipped: skipped.ulyz', output.getvalue())
+        self.assertFalse((self.root/'archive').exists())
+
+    def test_failed_format_change_preserves_old_post(self):
+        note(self.source/'a.md')
+        old_posts, _, _ = self.scan()
+        dest, content = old_posts['a.md']
+        target = self.root/dest; target.parent.mkdir(parents=True); target.write_bytes(content)
+        old = {'a.md': {'path': dest, 'hash': publisher.digest(content)}}
+        (self.source/'a.md').unlink()
+        (self.source/'a.ulyz').write_bytes(b'bad zip')
+        desired, errors, _ = self.scan()
+        publisher.recover_pairs(desired, errors, old, self.root)
+        self.assertEqual(desired['a.md'], (dest, content))
+        self.assertFalse(publisher.plan('log', self.root, desired, old))
+
+    def test_archive_real_image(self):
+        import zipfile
+        fixture = ROOT/'tests/fixtures/sample.ulyz'
+        with zipfile.ZipFile(fixture) as original, zipfile.ZipFile(self.source/'photo.ulyz', 'w') as dest:
+            for info in original.infolist():
+                data = original.read(info)
+                if info.filename.endswith('/Content.xml'):
+                    data = data.replace(b'</string>', b'<p><tags><tag kind="divider">----</tag></tags></p><p>publish: 2026-12-01</p><p>tags: test</p></string>')
+                dest.writestr(info, data)
+        posts, errors, images = self.scan()
+        self.assertFalse(errors); self.assertEqual(len(images), 1)
+        archive = self.root/'archive'
+        publisher.archive_posts(archive, self.source, posts, images)
+        for name, data in images.items():
+            self.assertEqual((archive/'images'/name).read_bytes(), data)
+            self.assertIn('images/'+name, (archive/'photo.md').read_text())

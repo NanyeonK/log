@@ -22,7 +22,7 @@ def test_offline_transactions():
         (vault/'_TEMPLATE-log.md').write_text('template')
         (vault/'en').mkdir(); (vault/'images/f').mkdir(parents=True)
         (vault/'images/f/a.jpg').write_bytes(b'one'); (vault/'images/f/b.jpg').write_bytes(b'two')
-        text = '---\ntitle: Example\ndate: "2026-11-22"\npublish: true\ntags: []\n---\n![one](images/f/a.jpg)\n\n![two](images/f/b.jpg)\n'
+        text = '---\ntitle: Example\ndate: "2026-11-22"\npublish: true\ntags: []\n---\n![one][image-1]\n\n![two][image-2]\n\n[image-1]:\timages/f/a.jpg\n[image-2]:\timages/f/b.jpg\n'
         (vault/'a.md').write_text(text); (vault/'en/a.md').write_text(text.replace('Example', 'English'))
         env = os.environ.copy(); env.update(GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.invalid', GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.invalid', BLOG_IMAGE_SINK='repo')
         remotes = {}; repos = {}
@@ -52,6 +52,12 @@ def test_offline_transactions():
         def tree():
             return run('git', '--git-dir', str(remotes['log']), 'ls-tree', '-r', '--name-only', 'main')
         invoke(); assert 'src/content/posts/a.md' in tree() and 'src/content/posts/en/a.md' in tree()
+        (vault/'a.md').write_text(text.replace('Example', 'Archive failure still publishes'))
+        env['BLOG_ARCHIVE_DIR'] = str(root/'archive')
+        with patch.object(publisher, 'archive_posts', side_effect=OSError('archive unavailable')):
+            invoke()
+        assert b'Archive failure still publishes' in subprocess.check_output(['git', '--git-dir', str(remotes['log']), 'show', 'main:src/content/posts/a.md'])
+        del env['BLOG_ARCHIVE_DIR']
         assert 'lang="ko"' in built['posts/a/index.html'] and 'lang="en"' in built['en/posts/a/index.html']
         for data, name in [(b'one', 'a.jpg'), (b'two', 'b.jpg')]:
             key = publisher.digest(data)[:12]+'-'+name

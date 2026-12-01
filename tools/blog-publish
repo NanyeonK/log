@@ -8,16 +8,24 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unicodedata
 from urllib.parse import quote, urlsplit
+
+_loader = importlib.machinery.SourceFileLoader('ulyz_to_post', str(Path(__file__).resolve().parent/'ulyz-to-post'))
+_spec = importlib.util.spec_from_loader(_loader.name, _loader)
+ulyz = importlib.util.module_from_spec(_spec)
+_loader.exec_module(ulyz)
 
 HOME = Path.home()
 REPOS = {'academic': HOME/'project/nanyeonk.github.io', 'log': HOME/'project/log'}
@@ -73,8 +81,8 @@ def convert(path, kind, parsed=None):
         dest = f'content/blog/{slug}/index.md'
     else:
         tags = list(dict.fromkeys(tag for t in tags if (tag := unicodedata.normalize('NFC', t).strip())))
-        allowed = {'title', 'date', 'tags', 'publish', 'summary', 'cover', 'work', 'author', 'director', 'artist', 'place', 'location', 'visited', 'tool', 'platform', 'year', 'rating', 'tracks'}
-        unknown = data.keys() - allowed
+        allowed = {'title', 'date', 'tags', 'publish', 'lang', 'slug', 'summary', 'cover', 'work', 'author', 'director', 'artist', 'place', 'location', 'visited', 'tool', 'platform', 'year', 'rating', 'tracks'}
+        unknown = data.keys() - allowed if path.suffix != '.ulyz' else set()
         if unknown:
             key = str(next(iter(unknown)))
             safe = ''.join(c for c in key if c.isalnum() or c in '_-')[:40]
@@ -144,21 +152,45 @@ def image_refs(path, source, parsed=None, cache=None):
     data, body = parsed if parsed is not None else parse(path.read_text(encoding='utf-8'))
     body = trim_body(body)
     refs = []
-    for node in markdown(body)['nodes']:
+    parsed_body = markdown(body)
+    nodes = parsed_body['nodes']
+    definitions = {}
+    for node in nodes:
+        if node['type'] == 'definition': definitions.setdefault(node['identifier'], []).append(node)
+    used = set()
+    for node in nodes:
+        if node['type'] != 'imageReference': continue
+        line = node.get('line', '?')
+        matches = definitions.get(node['identifier'], [])
+        if node.get('footnote') or node.get('referenceType') != 'full' or len(matches) != 1:
+            raise ValueError(f'imageReference at line {line}')
+        if '<' in node.get('alt', '') or '>' in node.get('alt', ''):
+            raise ValueError(f'image alt text at line {line}')
+        definition = matches[0]
+        ref = definition.get('url', '')
+        if definition.get('title') is not None or not valid_image(ref) or 'urlStart' not in definition:
+            raise ValueError(f'invalid image reference at line {line}')
+        used.add(node['identifier'])
+        refs.append(ref)
+    for node in nodes:
         typ, line = node['type'], node.get('line', '?')
         if typ == 'html':
             raise ValueError(f'raw HTML at line {line}')
         if typ == 'text' and '![[' in node.get('value', ''):
             raise ValueError(f'wiki-style image embed at line {line}')
-        if typ == 'definition' and node.get('url', '').startswith('images/'):
+        if typ == 'linkReference' and node['identifier'] in used:
+            raise ValueError(f'shared image definition at line {line}')
+        if typ == 'definition' and node.get('url', '').startswith('images/') and node['identifier'] not in used:
             raise ValueError(f'image link definition at line {line}')
-        if typ == 'imageReference': raise ValueError(f'imageReference at line {line}')
         if typ == 'image':
+            if '<' in node.get('alt', '') or '>' in node.get('alt', ''): raise ValueError(f'image alt text at line {line}')
             if node.get('footnote'): raise ValueError(f'image in footnote at line {line}')
             if node.get('title') is not None: raise ValueError(f'image title at line {line}')
             ref = node.get('url', '')
             if not valid_image(ref) or 'urlStart' not in node: raise ValueError(f'invalid image reference at line {line}')
             refs.append(ref)
+    if parsed_body['unmatchedImages']:
+        raise ValueError(f"imageReference at line {parsed_body['unmatchedImages'][0]['line']}")
     cover = data.get('cover')
     if 'cover' in data:
         if valid_image(cover): refs.append(cover)
@@ -198,7 +230,7 @@ def snapshot(source, kind):
     if kind == 'log' and en.exists(): paths += list(en.iterdir())
     result = {}
     for path in paths:
-        if not path.name.endswith('.md'): continue
+        if not (path.name.endswith('.md') or (kind == 'log' and path.name.endswith('.ulyz'))): continue
         key = path.relative_to(source).as_posix()
         if path.is_symlink(): result[key] = ValueError('symlinked source files are not allowed'); continue
         fds = []
@@ -207,7 +239,11 @@ def snapshot(source, kind):
             if '/' in key:
                 fd = os.open('en', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd); fds.append(fd)
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd); fds.append(fd)
-            with os.fdopen(os.dup(fd), 'rb') as stream: result[key] = stream.read()
+            if path.suffix == '.ulyz' and os.fstat(fd).st_size > ulyz.MAX_TOTAL:
+                result[key] = ValueError(f'{key}: archive size limit'); continue
+            with os.fdopen(os.dup(fd), 'rb') as stream:
+                raw = stream.read(ulyz.MAX_TOTAL + 1) if path.suffix == '.ulyz' else stream.read()
+                result[key] = ValueError(f'{key}: archive size limit') if path.suffix == '.ulyz' and len(raw) > ulyz.MAX_TOTAL else raw
         except OSError as exc: result[key] = exc
         finally:
             for fd in reversed(fds): os.close(fd)
@@ -229,25 +265,51 @@ def scan(kind, source, errors=None, images=None, snap=None):
     snap = snapshot(source, kind) if snap is None else snap
     errors = errors if errors is not None else {}
     output, parsed_sources, image_sources, image_cache = {}, {}, {}, {}
+    def counterpart(key):
+        base = key.removeprefix('en/')
+        stem = str(Path(base).with_suffix(''))
+        return next((stem + ext for ext in ('.md', '.ulyz') if stem + ext in snap), base)
+    # Detect collisions before parsing, including unpublished sheets.
+    seen = {}
+    clashes = {}
+    for key in snap:
+        if Path(key).name.startswith('_'): continue
+        stem = re.sub(r'^\d{4}-\d{2}-\d{2}-', '', Path(key).stem)
+        identity = (key.startswith('en/'), slugify(stem))
+        seen.setdefault(identity, []).append(key)
+    for members in seen.values():
+        if len(members) > 1:
+            message = 'published slug collision: ' + ', '.join(sorted(members))
+            for key in members: clashes[key] = message
     for key in sorted(snap, key=lambda x: (x.startswith('en/'), x)):
         if Path(key).name.startswith('_'): continue
         path = source/key
         try:
             raw = snap[key]
             if isinstance(raw, Exception): raise raw
-            text = raw.decode('utf-8')
-            if kind == 'academic': text = text.replace('\r\n', '\n').replace('\r', '\n')
-            parsed = ({}, text) if kind == 'academic' and not re.match(r'\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)', text, re.S) else parse(text)
+            if key in clashes: raise ValueError(clashes[key])
+            if path.suffix == '.ulyz':
+                rawslug = re.sub(r'^\d{4}-\d{2}-\d{2}-', '', path.stem)
+                slug = slugify(rawslug)
+                if not slug: raise ValueError('no usable slug')
+                image_slug = slug + '-' + digest(key.encode())[:16]
+                parsed_data, body, extracted = ulyz.read_post(raw, image_slug)
+                parsed = (parsed_data, body)
+            else:
+                extracted = {}
+                text = raw.decode('utf-8')
+            if path.suffix != '.ulyz' and kind == 'academic': text = text.replace('\r\n', '\n').replace('\r', '\n')
+            if path.suffix != '.ulyz': parsed = parse(text)
             if kind == 'log': parsed = (parsed[0], trim_body(parsed[1]))
             parsed_sources[key] = parsed
             result = convert(path, kind, parsed)
             if not result: continue
             if kind == 'log' and key.startswith('en/'):
-                ko = key[3:]
+                ko = counterpart(key)
                 if ko not in output: continue
-            refs = image_refs(path, source, parsed, image_cache) if kind == 'log' else {}
+            refs = extracted if path.suffix == '.ulyz' else image_refs(path, source, parsed, image_cache)
             dest, content = result
-            if kind == 'log' and key.startswith('en/'): dest = output[key[3:]][0].replace('src/content/posts/', 'src/content/posts/en/', 1)
+            if kind == 'log' and key.startswith('en/'): dest = output[counterpart(key)][0].replace('src/content/posts/', 'src/content/posts/en/', 1)
             collisions = [k for k, v in output.items() if v[0] == dest]
             if collisions:
                 if kind == 'academic': raise ValueError(f'published slug collision: {dest}')
@@ -257,23 +319,107 @@ def scan(kind, source, errors=None, images=None, snap=None):
             output[key] = (dest, content); image_sources[key] = refs
         except Exception as exc:
             if kind != 'log': raise
-            errors[key] = ScanError(exc)
+            errors[key] = ScanError(ValueError(f'{key}: {exc}') if path.suffix == '.ulyz' else exc)
     if kind == 'log':
         withdrawn = {key for key, parsed in parsed_sources.items() if parsed[0].get('publish') is False}
         for key in list(errors):
-            base = key.removeprefix('en/')
+            if key in clashes: continue
+            base = counterpart(key)
             if base not in snap or base in withdrawn:
-                errors.pop(base, None); errors.pop('en/'+base, None)
-                output.pop(base, None); output.pop('en/'+base, None)
+                for paired in (base, *[k for k in snap if k.startswith('en/') and counterpart(k) == base]):
+                    errors.pop(paired, None); output.pop(paired, None)
             else:
-                for paired in (base, 'en/'+base):
+                for paired in (base, *[k for k in snap if k.startswith('en/') and counterpart(k) == base]):
                     if paired not in withdrawn:
-                        errors.setdefault(paired, 'paired source has errors')
+                        errors.setdefault(paired, f'{paired}: paired source has errors')
                     output.pop(paired, None)
                 for paired in withdrawn: errors.pop(paired, None)
     if images is not None:
         for key in output: images.update(image_sources.get(key, {}))
     return output
+
+def archive_posts(directory, source, desired, images, other_sources=(), preserve_missing=False):
+    root = Path(os.path.abspath(Path(directory).expanduser()))
+    if root.is_symlink(): raise ValueError('symlinked archive root')
+    for folder in (source, *other_sources):
+        folder = folder.resolve()
+        resolved_root = root.resolve()
+        if resolved_root.is_relative_to(folder) or folder.is_relative_to(resolved_root): raise ValueError('archive cannot be inside source folder or contain a source folder')
+    pending = {}
+    for key, (dest, content) in desired.items():
+        if not key.endswith('.ulyz'): continue
+        slug = Path(dest).stem
+        subdir = Path('en') if key.startswith('en/') else Path()
+        targets = [(subdir/(slug + '.md'), content)]
+        data, body = parse(content.decode('utf-8'))
+        for name, payload in images.items():
+            ref = 'images/' + name
+            if ref in body or data.get('cover') == ref:
+                targets.append((Path('images')/name, payload))
+        for relative, payload in targets:
+            if relative.is_absolute() or any('..' in part for part in relative.parts): raise ValueError(f'{key}: unsafe archive path')
+            if relative in pending and pending[relative][1] != payload: raise ValueError(f'{key}: conflicting archive destination {relative}')
+            pending[relative] = (key, payload)
+    root.mkdir(parents=True, exist_ok=True)
+    manifest_path = root/'.blog-archive-manifest.json'
+    def safe(target):
+        for path in (target, *target.parents):
+            try:
+                if stat.S_ISLNK(path.lstat().st_mode): return False
+            except FileNotFoundError: pass
+            if path == root: break
+        return True
+    def atomic_write(target, payload):
+        if not safe(target): raise ValueError('symlink destination')
+        fd, name = tempfile.mkstemp(dir=target.parent, prefix='.blog-archive-')
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(payload); stream.flush(); os.fsync(stream.fileno())
+            if not safe(target): raise ValueError('symlink destination')
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+    if not safe(manifest_path): raise ValueError('symlinked archive manifest')
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {'version': 1, 'files': {}}
+    if manifest.get('version') != 1 or not isinstance(manifest.get('files'), dict): raise ValueError('invalid archive manifest')
+    owned = manifest['files']
+    for name, old_hash in list(owned.items()):
+        rel = Path(name)
+        if rel.is_absolute() or not rel.parts or '..' in rel.parts or name == manifest_path.name or not isinstance(old_hash, str):
+            raise ValueError('invalid archive manifest path')
+    for name, old_hash in list(owned.items()):
+        target = root/name
+        try:
+            if not safe(target): raise ValueError('symlink destination')
+            if target.exists() and (not target.is_file() or digest(target.read_bytes()) != old_hash):
+                raise ValueError('externally modified destination')
+        except (OSError, ValueError) as exc:
+            print(f'[warning] archive {name}: {safe_diagnostic(exc)}', file=sys.stderr)
+            del owned[name]
+    for relative, (key, payload) in pending.items():
+        target = root/relative; name = relative.as_posix()
+        try:
+            if not safe(target): raise ValueError('symlink destination')
+            if target.exists() and (name not in owned or not target.is_file()):
+                raise ValueError('unmanaged destination')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(target, payload)
+            owned[name] = digest(payload)
+        except (OSError, ValueError) as exc:
+            print(f'[warning] archive {name}: {safe_diagnostic(exc)}', file=sys.stderr)
+    if not preserve_missing:
+        for name in set(owned) - {p.as_posix() for p in pending}:
+            relative = Path(name); target = root/relative
+            try:
+                if not safe(target): raise ValueError('symlink destination')
+                if target.exists():
+                    if not target.is_file(): raise ValueError('invalid destination')
+                    target.unlink()
+                del owned[name]
+            except (OSError, ValueError) as exc:
+                print(f'[warning] archive {name}: {safe_diagnostic(exc)}', file=sys.stderr)
+    atomic_write(manifest_path, (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode())
 
 def image_plan(images, old):
     return {name: path for name, path in images.items() if old.get(name) != digest(path)}
@@ -340,7 +486,7 @@ def validate_image_base(base):
 
 def guard_absent(source, old, allow_mass, snap=None):
     snap = snapshot(source, 'log') if snap is None else snap
-    missing = set(old) - set(snap)
+    missing = {k for k in old if k not in snap and not any(str(Path(k).with_suffix(ext)) in snap for ext in ('.md', '.ulyz'))}
     if missing and not any(k.startswith('_TEMPLATE-') and '/' not in k and not isinstance(v, Exception) for k, v in snap.items()): raise ValueError('log source sentinel missing')
     if len(missing) > 2 and not allow_mass: raise ValueError('more than 2 absent posts; use --allow-mass-removal')
 
@@ -349,11 +495,19 @@ def guard_removals(sources, state, allow_mass, snapshots=None):
     guard_absent(sources['log'], state['log'], allow_mass, snap=snapshots['log'])
 
 def recover_pairs(desired, errors, old, repo):
+    collision_slugs = {slugify(re.sub(r'^\d{4}-\d{2}-\d{2}-', '', Path(key).stem))
+                       for key, error in errors.items() if not key.startswith('en/') and 'published slug collision:' in str(error)}
+    for prior in old:
+        slug = slugify(re.sub(r'^\d{4}-\d{2}-\d{2}-', '', Path(prior).stem))
+        if slug in collision_slugs:
+            errors.setdefault(prior, 'paired source has collision')
     for key in errors:
-        if key in old:
-            item = old[key]
-            data = current(repo, item['path'])
-            if data is not None: desired[key] = (item['path'], data)
+        candidates = [key] + [str(Path(key).with_suffix(ext)) for ext in ('.md', '.ulyz')]
+        for prior in dict.fromkeys(candidates):
+            if prior in old:
+                item = old[prior]
+                data = current(repo, item['path'])
+                if data is not None: desired[prior] = (item['path'], data)
 
 def current(repo, dest):
     p = repo/dest
@@ -434,8 +588,11 @@ def main():
         snapshots = {'log': snapshot(sources['log'], 'log')}
         desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
         guard_removals(sources, state, args.allow_mass_removal, snapshots)
+        for key, raw in snapshots['log'].items():
+            if key.endswith('.ulyz') and key not in desired['log'] and key not in errors and not isinstance(raw, Exception):
+                print(f'[dry-run] skipped: {file_label(key)}')
         if images: images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
-        for key, error in errors.items(): print(f'[error] {file_label(key)}: {safe_diagnostic(error)}')
+        for key, error in errors.items(): print(f'[error] {file_label(key)}: {error if key.endswith('.ulyz') or 'collision:' in str(error) else safe_diagnostic(error)}')
         recover_pairs(desired['log'], errors, state['log'], REPOS['log'])
         old_images = state.get('images', {}).get(image_key, {})
         transfers = repo_image_plan(images, old_images, REPOS['log']) if sink == 'repo' else image_plan(images, old_images)
@@ -456,7 +613,9 @@ def main():
         snapshots = {'log': snapshot(sources['log'], 'log')}
         desired = {'academic': scan('academic', sources['academic']), 'log': scan('log', sources['log'], errors, images, snapshots['log'])}
         guard_removals(sources, state, args.allow_mass_removal, snapshots)
-        for key, error in errors.items(): print(f'[error] {file_label(key)}: {safe_diagnostic(error)}', file=sys.stderr)
+        archive_desired, archive_images = desired['log'].copy(), images.copy()
+        archive_dir = os.environ.get('BLOG_ARCHIVE_DIR')
+        for key, error in errors.items(): print(f'[error] {file_label(key)}: {error if key.endswith('.ulyz') or 'collision:' in str(error) else safe_diagnostic(error)}', file=sys.stderr)
         if images:
             images = prepare_images(desired['log'], images, os.environ.get('BLOG_IMAGE_PUBLIC_BASE', '') if sink == 'r2' else None)
             if sink == 'r2' and (not remote or not shutil.which('rclone')): raise ValueError('r2 images require named BLOG_IMAGE_REMOTE and rclone')
@@ -527,6 +686,9 @@ def main():
                 if kind == 'log': state['images'] = image_states
                 save_json(DEFAULT/'state.json', state)
                 if changes: journal.unlink()
+            if archive_dir:
+                try: archive_posts(archive_dir, sources['log'], archive_desired, archive_images, (sources['academic'],), preserve_missing=bool(errors))
+                except Exception as exc: print(f'[warning] archive: {safe_diagnostic(exc)}', file=sys.stderr)
 
 if __name__ == '__main__':
     try: main()

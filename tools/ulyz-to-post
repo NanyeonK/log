@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Conservative Ulysses archive reader. No extraction; ImageMagick converts HEIC/HEIF."""
+import datetime
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import PurePosixPath
+
+MAX_FILE = 32 * 1024 * 1024
+MAX_TOTAL = 128 * 1024 * 1024
+MAX_FILES = 1024
+# ASSUMPTION: URL/url, description/title, orderedList, codeblock, code, delete, mark,
+# footnote, comment and inlineComment follow the structures handled below.
+FOOTER = {'publish', 'tags', 'summary', 'cover', 'work', 'author', 'director', 'artist', 'place', 'location', 'visited', 'tool', 'platform', 'year', 'rating', 'tracks', 'lang', 'slug'}
+HTML = re.compile(r'<\s*/?\s*[A-Za-z!][^>]*>')
+
+def escape(value):
+    if HTML.search(value): raise ValueError('raw HTML')
+    if '%%' in value or '++' in value: raise ValueError('unparsed comment marker')
+    return re.sub(r'([\\`*_{}\[\]()#+.!|>~-])', r'\\\1', value)
+
+def read_post(raw, slug):
+    if not slug or '/' in slug or '\\' in slug or '..' in slug:
+        raise ValueError('invalid image slug')
+    try:
+        z = zipfile.ZipFile(io.BytesIO(raw))
+        entries = z.infolist()
+        if len(entries) > MAX_FILES or sum(i.file_size for i in entries) > MAX_TOTAL: raise ValueError('zip size limit')
+        names = set()
+        roots = set()
+        for i in entries:
+            p = PurePosixPath(i.filename)
+            if not i.filename or '\\' in i.filename or p.is_absolute() or any(x in ('.', '..') for x in i.filename.rstrip('/').split('/')) or re.match(r'^[A-Za-z]:', i.filename): raise ValueError('zip traversal')
+            if i.filename in names: raise ValueError('duplicate zip entry')
+            names.add(i.filename)
+            if i.file_size > MAX_FILE: raise ValueError('zip size limit')
+            if len(p.parts) and p.parts[0].endswith('.ulysses'): roots.add(p.parts[0])
+            else: raise ValueError('unexpected zip entry')
+            if (i.external_attr >> 16) & 0o170000 == 0o120000: raise ValueError('zip symlink')
+        if len(roots) != 1: raise ValueError('expected exactly one ulysses directory')
+        root = next(iter(roots))
+        xml = z.read(root + '/Content.xml').decode('utf-8')
+        if re.search(r'<!\s*(DOCTYPE|ENTITY|--)', xml, re.I): raise ValueError('XML entities, DTD or comments are unsupported')
+        tree = ET.fromstring(xml)
+        if tree.tag != 'sheet': raise ValueError('unexpected XML root')
+        strings = tree.findall('string')
+        if len(strings) != 1 or any(c.tag not in ('markup', 'string') for c in tree): raise ValueError('unexpected sheet structure')
+        string = strings[0]
+        if (string.text or '').strip() or any(c.tag != 'p' or (c.tail or '').strip() for c in string): raise ValueError('unexpected string content')
+        media = {}
+        for i in entries:
+            prefix = root + '/Media/'
+            if not i.is_dir() and i.filename.startswith(prefix):
+                name = i.filename[len(prefix):]
+                if '/' in name: raise ValueError('nested media')
+                m = re.fullmatch(r'(.+)\.([0-9a-fA-F]{32})\.([A-Za-z0-9]+)', name)
+                if not m: raise ValueError('invalid media filename')
+                media.setdefault(m.group(2).lower(), []).append((m.group(1), m.group(3).lower(), i))
+        images = {}
+        image_order = []
+        def inline(node):
+            result = escape(node.text or '')
+            for child in node:
+                if child.tag not in ('tag', 'element'): raise ValueError('unsupported XML element ' + str(child.tag))
+                kind = child.get('kind', '')
+                attrs = {}
+                for a in child.findall('attribute'):
+                    key = a.get('identifier', '')
+                    if key in attrs or len(a): raise ValueError('invalid attribute ' + key)
+                    attrs[key] = a.text or ''
+                if kind == 'image':
+                    if child.tag != 'element' or set(attrs) - {'image', 'description', 'caption', 'title'} or any(c.tag != 'attribute' for c in child): raise ValueError('invalid image')
+                    ident = attrs.get('image', '').lower()
+                    matches = media.get(ident, [])
+                    if not re.fullmatch(r'[0-9a-f]{32}', ident) or len(matches) != 1: raise ValueError('empty or unresolved image')
+                    original, ext, info = matches[0]
+                    if ext not in ('jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif'): raise ValueError('unsupported image extension')
+                    data = z.read(info)
+                    if ext in ('heic', 'heif'):
+                        tool = shutil.which('magick') or shutil.which('convert')
+                        if not tool: raise ValueError('HEIC conversion requires ImageMagick')
+                        proc = subprocess.run([tool, '-', '-quality', '95', 'jpeg:-'], input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        if proc.returncode or not proc.stdout: raise ValueError('HEIC conversion failed (ImageMagick)')
+                        data, ext = proc.stdout, 'jpg'
+                    safe = ''.join(c if c.isalnum() or c in '_-' else '-' for c in unicodedata.normalize('NFC', original)).strip('-') or 'image'
+                    name = safe + '-' + ident + '.' + ext
+                    ref = 'images/' + slug + '/' + name
+                    images[slug + '/' + name] = data
+                    image_order.append(ref)
+                    result += '![' + escape(attrs.get('description') or attrs.get('caption') or '') + '](' + ref + ')'
+                elif kind in ('comment', 'inlineComment'):
+                    pass  # ASSUMPTION: Ulysses comment elements contain only private content.
+                elif kind in ('strong', 'emph', 'code', 'link', 'delete', 'mark', 'footnote'):
+                    if set(attrs) - ({'url', 'URL'} if kind == 'link' else set()): raise ValueError('unsupported attribute in ' + kind)
+                    # Elements hold their display content as text and non-attribute children.
+                    text = (child.text or '') if kind == 'code' else escape(child.text or '')
+                    for sub in child:
+                        if kind == 'code' and sub.tag != 'attribute':
+                            raise ValueError('nested element in code')
+                        if sub.tag != 'attribute':
+                            wrapper = ET.Element('wrapper'); wrapper.append(sub)
+                            tail = sub.tail; sub.tail = None
+                            try: text += inline(wrapper)
+                            finally: sub.tail = tail
+                        text += (sub.tail or '') if kind == 'code' else escape(sub.tail or '')
+                    if kind == 'link':
+                        # ASSUMPTION: URL/url attributes carry link targets.
+                        url = attrs.get('URL', attrs.get('url', ''))
+                        if not url:
+                            result += text
+                            result += escape(child.tail or '')
+                            continue
+                        if not re.match(r'^https?://[^\s<>()]+$', url): raise ValueError('invalid link URL')
+                        result += '[' + text + '](' + url + ')'
+                    elif kind == 'code':
+                        fence = '`' * (max((len(m.group()) for m in re.finditer(r'`+', text)), default=0) + 1)
+                        result += fence + text + fence
+                    elif kind in ('delete', 'mark', 'footnote'): result += text  # ASSUMPTION: retain visible text
+                    else: result += ('**' if kind == 'strong' else '*') + text + ('**' if kind == 'strong' else '*')
+                else: raise ValueError('unsupported kind ' + kind)
+                result += escape(child.tail or '')
+            return result
+        def visible_text(node):
+            if node.tag in ('tags', 'attribute') or node.get('kind') in ('comment', 'inlineComment'):
+                return ''
+            return (node.text or '') + ''.join(visible_text(c) + (c.tail or '') for c in node)
+        paras = []
+        for p in string:
+            kinds = []
+            for tags in p.findall('tags'):
+                if (tags.text or '').strip() or any(t.tag != 'tag' or len(t) for t in tags): raise ValueError('invalid paragraph tags')
+                kinds.extend(t.get('kind', '') for t in tags)
+            if len(kinds) > 1: raise ValueError('multiple paragraph kinds')
+            kind = kinds[0] if kinds else ''
+            if kind == 'comment':
+                paras.append((kind, '', '', False, False))
+                continue
+            copy = ET.Element('p'); copy.text = p.text
+            for c in p:
+                if c.tag == 'tags':
+                    if c.tail: copy.text = (copy.text or '') + c.tail
+                else: copy.append(c)
+            if kind == 'codeblock':
+                if len(copy): raise ValueError('nested element in codeblock')
+                content = copy.text or ''
+            else:
+                content = inline(copy)
+            allowed = {'', 'heading1', 'heading2', 'heading3', 'heading4', 'heading5', 'heading6', 'unorderedList', 'orderedList', 'blockquote', 'divider', 'codeblock', 'comment'}
+            if kind not in allowed: raise ValueError('unsupported kind ' + kind)
+            plain = visible_text(p).strip()
+            blank = not (p.text or '').strip() and len(p) == 0
+            plain_footer = len(p) == 0 and not kind
+            paras.append((kind, content, plain, blank, plain_footer))
+        first = next((i for i, p in enumerate(paras) if p[2]), None)
+        if first is None: raise ValueError('empty title')
+        title = paras[first][2]
+        body = paras[first+1:]
+        footer = {}
+        dividers = [n for n, p in enumerate(body) if p[0] == 'divider']
+        if dividers and all(blank or (plain_footer and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*\s*:.*', text)) for kind, _, text, blank, plain_footer in body[dividers[-1]+1:]):
+            n = dividers[-1]
+            for kind, _, text, _, _ in body[n+1:]:
+                if not text: continue
+                if kind or ':' not in text: raise ValueError('invalid footer line')
+                key, value = (x.strip() for x in text.split(':', 1))
+                if key in ('title', 'date', 'publish') and key != 'publish': raise ValueError('reserved footer key ' + key)
+                if key in footer: raise ValueError('duplicate footer key ' + key)
+                footer[key] = value
+            body = body[:n]
+        data = {'title': title, 'publish': bool(footer.get('publish'))}
+        if footer.get('publish'):
+            date = footer['publish']
+            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date): raise ValueError('invalid publish date')
+            datetime.date.fromisoformat(date); data['date'] = date
+        for k, v in footer.items():
+            if not v or k == 'publish': continue
+            if k in ('tags', 'tracks'): data[k] = [x.strip() for x in v.split(',') if x.strip()]
+            elif k in ('year', 'cover'):
+                if not re.fullmatch(r'\d+', v): raise ValueError('invalid ' + k)
+                data[k] = int(v)
+            elif k == 'rating':
+                try: data[k] = float(v)
+                except ValueError: raise ValueError('invalid rating')
+                if not 1 <= data[k] <= 5: raise ValueError('invalid rating')
+            else: data[k] = v
+        if data['publish'] and 'tags' not in data: data['tags'] = []
+        if 'cover' in data:
+            idx = data['cover']
+            if not 1 <= idx <= len(image_order): raise ValueError('invalid cover index')
+            data['cover'] = image_order[idx-1]
+        elif image_order: data['cover'] = image_order[0]
+        output = []
+        for kind, content, _, _, _ in body:
+            if kind == 'comment': continue  # ASSUMPTION: paragraph comment denotes private content.
+            if kind.startswith('heading'): content = '#' * int(kind[-1]) + ' ' + content
+            elif kind == 'unorderedList': content = '- ' + content
+            elif kind == 'orderedList': content = '1. ' + content
+            elif kind == 'blockquote': content = '> ' + content
+            elif kind == 'divider': content = '----'
+            elif kind == 'codeblock':
+                fence = '`' * max(3, max((len(m.group()) for m in re.finditer(r'`+', content)), default=0) + 1)
+                content = fence + '\n' + content + '\n' + fence
+            output.append(content)
+        return data, '\n'.join(output), images
+    except (zipfile.BadZipFile, KeyError, ET.ParseError) as exc:
+        raise ValueError('invalid Ulysses archive') from exc
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2: sys.exit('usage: ulyz-to-post FILE.ulyz')
+    try:
+        from pathlib import Path
+        p = Path(sys.argv[1])
+        with p.open('rb') as stream:
+            if os.fstat(stream.fileno()).st_size > MAX_TOTAL: raise ValueError('archive size limit')
+            raw = stream.read(MAX_TOTAL + 1)
+            if len(raw) > MAX_TOTAL: raise ValueError('archive size limit')
+        data, body, images = read_post(raw, p.stem)
+        print(json.dumps({'frontmatter': data, 'body': body, 'images': list(images)}, ensure_ascii=False, indent=2))
+    except (ValueError, OSError) as e: sys.exit(f'{p.name}: {e}')
