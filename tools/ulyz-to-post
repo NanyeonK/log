@@ -166,6 +166,12 @@ def read_post(raw, slug, status=None):
         dividers = [n for n, p in enumerate(body) if p[0] == 'divider']
         if dividers and all(blank or (plain_footer and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*\s*:.*', text)) for kind, _, text, blank, plain_footer in body[dividers[-1]+1:]):
             n = dividers[-1]
+            fields = [(x.strip() for x in text.split(':', 1)) for _, _, text, _, _ in body[n+1:] if text]
+            fields = [tuple(field) for field in fields]
+            publish_values = [value for key, value in fields if key == 'publish']
+            if len(publish_values) == 1 and publish_values[0].lower() in ('false', 'no'):
+                if status is not None: status['withdrawn'] = True
+                return {'title': title, 'publish': False}, '', {}
             for kind, _, text, _, _ in body[n+1:]:
                 if not text: continue
                 if kind or ':' not in text: raise ValueError('invalid footer line')

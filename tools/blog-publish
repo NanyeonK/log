@@ -311,7 +311,8 @@ def scan(kind, source, errors=None, images=None, snap=None, tracked=None):
             if path.suffix != '.ulyz':
                 phase = 'front matter parsing'
                 parsed = parse(text)
-                if re.search(r'(?im)^publish\s*:\s*(?:false|no)\s*(?:#.*)?$', text.split('---', 2)[1]):
+                value = parsed[0].get('publish')
+                if isinstance(value, str) and value.lower() in ('false', 'no'):
                     parsed[0]['publish'] = False
             if kind == 'log': parsed = (parsed[0], trim_body(parsed[1]))
             parsed_sources[key] = parsed

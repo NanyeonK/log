@@ -296,7 +296,7 @@ class SnapshotRules(unittest.TestCase):
         (self.source/'a.md').unlink()
         self.assertEqual([x[0] for x in self.changes()], ['remove', 'remove'])
     def test_korean_error_preserves_pair(self):
-        (self.source/'a.md').write_text('---\npublish: "false"\n---\n')
+        (self.source/'a.md').write_text('---\npublish: "maybe"\n---\n')
         self.assertEqual(self.changes(), [])
     def test_english_error_preserves_pair(self):
         note(self.source/'a.md', '', 'Updated')
